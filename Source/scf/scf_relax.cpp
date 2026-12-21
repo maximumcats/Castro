@@ -10,44 +10,139 @@ using namespace amrex;
 #ifdef GRAVITY
 #ifdef ROTATION
 
-namespace scf {
+namespace {
+
+    // Along an isotherm at fixed composition, dH = dP/rho = P_rho d(log rho).
+    // Thermodynamic enthalpy e + P/rho would also include T ds.
+    struct Barotrope {
+        static constexpr int intervals = 4096;
+        Real rho_surface;
+        Real dlogrho;
+        Real surface_pressure;
+        Real h_max;
+        Gpu::DeviceVector<Real> enthalpy{};
+
+        Barotrope (const MultiFab& state, const Box& domain, Real rho_max)
+            : rho_surface(state.min(URHO)),
+              enthalpy(intervals + 1)
+        {
+            if (!(rho_surface > 0 && rho_surface < rho_max)) {
+                amrex::Abort("SCF requires an ambient density between zero and the peak density");
+            }
+
+            dlogrho = std::log(rho_max / rho_surface) / intervals;
+
+            // The initial model supplies uniform temperature and mass fractions.
+            const auto& iv = domain.smallEnd();
+            FArrayBox sample(Box(iv, iv), NUM_STATE, The_Pinned_Arena());
+            state.copyTo(sample);
+            Gpu::streamSynchronize();
+            eos_t eos_state;
+            eos_state.T = sample(iv, UTEMP);
+            for (int n = 0; n < NumSpec; ++n) {
+                eos_state.xn[n] = sample(iv, UFS+n) / sample(iv, URHO);
+            }
+#if NAUX_NET > 0
+            for (int n = 0; n < NumAux; ++n) {
+                eos_state.aux[n] = sample(iv, UFX+n) / sample(iv, URHO);
+            }
+#endif
+            Vector<Real> h(intervals + 1, 0.0_rt);
+            Real prev = 0.0_rt;
+            for (int n = 0; n <= intervals; ++n) {
+                eos_state.rho = rho_surface * std::exp(n * dlogrho);
+                eos(eos_input_rt, eos_state);
+                if (!(eos_state.dpdr > 0) || !std::isfinite(eos_state.dpdr)) {
+                    amrex::Abort("SCF requires positive isothermal compressibility");
+                }
+                if (n == 0) {
+                    surface_pressure = eos_state.p;
+                } else {
+                    h[n] = h[n-1] + 0.5_rt * dlogrho * (prev + eos_state.dpdr);
+                }
+                prev = eos_state.dpdr;
+            }
+            h_max = h.back();
+            for (auto& value : h) {
+                value /= h_max;
+            }
+            Gpu::copy(Gpu::hostToDevice, h.begin(), h.end(), enthalpy.begin());
+        }
+    };
 
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-    Real scale_factor (int i, int j, int k,
-                       const GeometryData& geomdata,
-                       GpuArray<Real, 3> scf_r)
+    Real invert_barotrope (Real h, const Real* table, Real rho_surface, Real dlogrho)
     {
-        const auto *dx = geomdata.CellSize();
-
-        GpuArray<Real, 3> r = {0.0};
-        position(i, j, k, geomdata, r);
-        for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-            r[n] -= problem::center[n];
+        if (h <= 0.0_rt) {
+            return rho_surface;
         }
-
-        // Do a trilinear interpolation to find the contribution from
-        // this grid point. Limit so that only the nearest zone centers
-        // can participate. This implies that the maximum allowable
-        // distance from the target location is 0.5 * dx.
-
-        GpuArray<Real, 3> rr = {0.0};
-
-        for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-            rr[n] = std::abs(r[n] - scf_r[n]) / dx[n];
+        int lo = 0;
+        int hi = Barotrope::intervals;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) / 2;
+            if (table[mid] < h) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
-
-        Real scale;
-
-        if (rr[0] > 1.0_rt || rr[1] > 1.0_rt || rr[2] > 1.0_rt) {
-            scale = 0.0;
-        }
-        else {
-            scale = (1.0_rt - rr[0]) * (1.0_rt - rr[1]) * (1.0_rt - rr[2]);
-        }
-
-        return scale;
+        const Real fraction = (h - table[lo]) / (table[hi] - table[lo]);
+        return rho_surface * std::exp((lo + fraction) * dlogrho);
     }
 
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    GpuArray<Real, 3> displacement (int i, int j, int k, const GeometryData& geomdata)
+    {
+        GpuArray<Real, 3> r{};
+        position(i, j, k, geomdata, r);
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            r[d] -= problem::center[d];
+        }
+        return r;
+    }
+
+    // Interpolate on the finest level containing the entire stencil. Combining
+    // independently masked coarse and fine weights need not preserve constants.
+    Real surface_phi (Castro& star, int finest, int axis, Real radius)
+    {
+        for (int lev = finest; lev >= 0; --lev) {
+            auto& level = star.getLevel(lev);
+            const auto& phi = level.get_new_data(PhiGrav_Type);
+            const auto geomdata = level.Geom().data();
+            IntVect lower;
+            GpuArray<Real, AMREX_SPACEDIM> frac{};
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                Real x = problem::center[d] + (d == axis ? radius : 0.0_rt);
+                Real u = (x - geomdata.ProbLo(d)) / geomdata.CellSize(d) - 0.5_rt;
+                if (geomdata.Coord() == 1 && d == 0 && axis != d) {
+                    u = 0.0_rt;
+                }
+                lower[d] = static_cast<int>(std::floor(u));
+                frac[d] = u - lower[d];
+            }
+            const Box stencil(lower, lower + IntVect(1));
+            if (!phi.boxArray().contains(stencil)) {
+                continue;
+            }
+            FArrayBox values(stencil, 1, The_Pinned_Arena());
+            phi.copyTo(values);
+            Gpu::streamSynchronize();
+            Real result = 0.0_rt;
+            for (int corner = 0; corner < (1 << AMREX_SPACEDIM); ++corner) {
+                IntVect iv = lower;
+                Real weight = 1.0_rt;
+                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                    const int offset = (corner >> d) & 1;
+                    iv[d] += offset;
+                    weight *= offset ? frac[d] : 1.0_rt - frac[d];
+                }
+                result += weight * values(iv, 0);
+            }
+            return result;
+        }
+        amrex::Abort("SCF surface interpolation stencil lies outside the domain");
+        return 0.0_rt;
+    }
 }
 
 void Castro::scf_relaxation() {
@@ -103,457 +198,149 @@ void
 Castro::do_hscf_solve()
 {
 
-    // Do the initial relaxation setup. We need to fix two points
-    // to uniquely determine an equilibrium configuration for a
-    // rotating star. We are provided the distance from the center,
-    // and the axis we're measuring on.
-
-    GpuArray<Real, 3> scf_r_A = {problem::center[0], problem::center[1], problem::center[2]};
-    GpuArray<Real, 3> scf_r_B = {problem::center[0], problem::center[1], problem::center[2]};
-
-    // Note that the sign is somewhat arbitrary here.
-
-    scf_r_A[0] += castro::scf_equatorial_radius;
-    scf_r_B[2] += castro::scf_polar_radius;
-
-    // To do the relaxation loop, we need to know the target maximum
-    // enthalpy on the domain. So we'll loop through the grid and
-    // calculate what it should be, based on the density, temperature,
-    // and composition. We do not specify the latter two -- we assume
-    // that these are filled as desired in initdata. So, to get the
-    // maximum enthalpy, we'll loop through the grid, using the composition
-    // and temperature in each zone, combined with the requested maximum
-    // density, call the EOS to calculate the enthalpy for that combination,
-    // and then take the maximum of that. (Note that the current density on
-    // the grid is treated as an initial guess and does not need to reach
-    // the requested maximum.) The SCF procedure is only intended for a setup
-    // with uniform temperature and composition, so in that case this procedure
-    // should yield the same result as just picking a zone at random and using
-    // its temperature and composition. The reason for doing it this way is so
-    // that the user doesn't have to request temperature and composition in their
-    // inputs file (which is messy in general) -- they can tell us what composition
-    // they want by filling it in the initialization.
-
-    Real target_h_max = 0.0;
-
-    for (int lev = 0; lev <= parent->finestLevel(); ++lev) {
-
-        MultiFab& state_new = getLevel(lev).get_new_data(State_Type);
-
-        ReduceOps<ReduceOpMax> reduce_op;
-        ReduceData<Real> reduce_data(reduce_op);
-        using ReduceTuple = typename decltype(reduce_data)::Type;
-
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-        for (MFIter mfi(state_new, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-
-            const Box& bx = mfi.tilebox();
-
-            auto state_arr = state_new[mfi].array();
-
-            reduce_op.eval(bx, reduce_data,
-            [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
-            {
-                eos_t eos_state;
-
-                eos_state.rho = castro::scf_maximum_density;
-                eos_state.T   = state_arr(i,j,k,UTEMP);
-                for (int n = 0; n < NumSpec; ++n) {
-                    eos_state.xn[n] = state_arr(i,j,k,UFS+n) / state_arr(i,j,k,URHO);
-                }
-#if NAUX_NET > 0
-                for (int n = 0; n < NumAux; ++n) {
-                    eos_state.aux[n] = state_arr(i,j,k,UFX+n) / state_arr(i,j,k,URHO);
-                }
-#endif
-
-                eos(eos_input_rt, eos_state);
-
-                return {eos_state.h};
-            });
-
-        }
-
-        ReduceTuple hv = reduce_data.value();
-        target_h_max = amrex::max(target_h_max, amrex::get<0>(hv));
-
+    const int pole = rot_axis - 1;
+    const int equator = pole == 0 ? 1 : 0;
+    const Real ratio = scf_polar_radius / scf_equatorial_radius;
+    Real radius = scf_equatorial_radius;
+    if (pole >= AMREX_SPACEDIM || equator >= AMREX_SPACEDIM || geom.IsSPHERICAL() ||
+        (ratio < 1 && (!do_rotation || !rotation_include_centrifugal))) {
+        amrex::Abort("SCF requires a Cartesian or RZ star with a consistent rotation axis");
     }
 
-    ParallelDescriptor::ReduceRealMax(target_h_max);
+    if (scf_relax_tol <= 0.0_rt || scf_max_iterations < 1) {
+        amrex::Abort("SCF requires positive tolerance and iteration limit");
+    }
 
-    // Iterate until the system is relaxed by filling the level data
-    // and then doing a multilevel gravity solve.
+    const Barotrope eos_table(get_new_data(State_Type), geom.Domain(), scf_maximum_density);
+    const auto* table = eos_table.enthalpy.data();
+    const Real rho_surface = eos_table.rho_surface;
+    const Real dlogrho = eos_table.dlogrho;
+    const Real p_surface = eos_table.surface_pressure;
 
-    int ctr = 1;
-
-    while (ctr <= scf_max_iterations) {
-
-        const Real time = getLevel(0).state[State_Type].curTime();
-        const int finest_level = parent->finestLevel();
-        const int n_levs = finest_level + 1;
-
-        Vector<std::unique_ptr<MultiFab>> psi(n_levs);
-        Vector<std::unique_ptr<MultiFab>> enthalpy(n_levs);
-        Vector<std::unique_ptr<MultiFab>> state_vec(n_levs);
-        Vector<std::unique_ptr<MultiFab>> phi(n_levs);
-
-        // Construct a local MultiFab for the rotational psi.
-        // This does not change over the loop iterations, but
-        // this (and the data to follow) must be constructed
-        // inside the loop on each iteration because of regrids.
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-
-            psi[lev] = std::make_unique<MultiFab>(getLevel(lev).grids, getLevel(lev).dmap, 1, 0);
-
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-            for (MFIter mfi((*psi[lev]), TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-
-                const Box& bx = mfi.tilebox();
-
-                fill_rotational_psi(bx, (*psi[lev]).array(mfi), time);
-
+    Real previous_scale = 0.0_rt;
+    for (int iter = 1; iter <= scf_max_iterations; ++iter) {
+        const int finest = parent->finestLevel();
+        Vector<MultiFab> enthalpy(finest + 1);
+        // A positive H outside the box cannot be distinguished from a
+        // truncated star. Require the whole spheroid to fit.
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            const Real extent = d == pole ? radius * ratio : radius;
+            const bool on_axis = geom.IsRZ() && d == 0;
+            if ((!on_axis && problem::center[d] - extent < geom.ProbLo(d)) ||
+                problem::center[d] + extent > geom.ProbHi(d)) {
+                amrex::Abort("SCF star extends outside the domain");
             }
-
         }
-
-        // Construct a local MultiFab for the enthalpy.
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-            enthalpy[lev] = std::make_unique<MultiFab>(getLevel(lev).grids, getLevel(lev).dmap, 1, 0);
-        }
-
-        // Construct a local MultiFab for the state data. We do
-        // this because we have to mask out the state several times
-        // in the below calculation, and it's easiest to have a scratch
-        // copy of the data to work with.
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-            state_vec[lev] = std::make_unique<MultiFab>(getLevel(lev).grids, getLevel(lev).dmap, NUM_STATE, 0);
-            phi[lev] = std::make_unique<MultiFab>(getLevel(lev).grids, getLevel(lev).dmap, 1, 0);
-        }
-
-        // Copy in the state data. Mask it out on coarse levels.
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-
-            MultiFab::Copy((*state_vec[lev]), getLevel(lev).get_new_data(State_Type), 0, 0, NUM_STATE, 0);
-            MultiFab::Copy((*phi[lev]), getLevel(lev).get_new_data(PhiGrav_Type), 0, 0, 1, 0);
-
-            if (lev < finest_level) {
-                const MultiFab& mask = getLevel(lev+1).build_fine_mask();
-
-                for (int n = 0; n < NUM_STATE; ++n) {
-                    MultiFab::Multiply((*state_vec[lev]), mask, 0, n, 1, 0);
-                }
-
-                MultiFab::Multiply((*phi[lev]), mask, 0, 0, 1, 0);
-            }
-
-        }
-
-        // First step is to find the rotational frequency.
-
-        Real phi_A = 0.0;
-        Real psi_A = 0.0;
-        Real phi_B = 0.0;
-        Real psi_B = 0.0;
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-
-            auto geomdata = parent->Geom(lev).data();
-
-            ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum> reduce_op;
-            ReduceData<Real, Real, Real, Real> reduce_data(reduce_op);
-            using ReduceTuple = typename decltype(reduce_data)::Type;
-
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-            for (MFIter mfi((*phi[lev]), TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-
-                const Box& bx = mfi.tilebox();
-
-                auto phi_arr = (*phi[lev])[mfi].array();
-                auto psi_arr = (*psi[lev])[mfi].array();
-
-                reduce_op.eval(bx, reduce_data,
-                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
-                {
-                    Real scale_A = scf::scale_factor(i, j, k, geomdata, scf_r_A);
-
-                    Real dphi_A = scale_A * phi_arr(i,j,k);
-                    Real dpsi_A = scale_A * psi_arr(i,j,k);
-
-                    Real scale_B = scf::scale_factor(i, j, k, geomdata, scf_r_B);
-
-                    Real dphi_B = scale_B * phi_arr(i,j,k);
-                    Real dpsi_B = scale_B * psi_arr(i,j,k);
-
-                    return {dphi_A, dpsi_A, dphi_B, dpsi_B};
-                });
-            }
-
-            ReduceTuple hv = reduce_data.value();
-            phi_A += amrex::get<0>(hv);
-            psi_A += amrex::get<1>(hv);
-            phi_B += amrex::get<2>(hv);
-            psi_B += amrex::get<3>(hv);
-
-        }
-
-        ParallelDescriptor::ReduceRealSum(phi_A);
-        ParallelDescriptor::ReduceRealSum(psi_A);
-        ParallelDescriptor::ReduceRealSum(phi_B);
-        ParallelDescriptor::ReduceRealSum(psi_B);
-
-        // Now update the square of the rotation frequency, following Hachisu (Equation 16).
-        // Deal carefully with the special case where phi_A and phi_B are equal -- we assume
-        // this is the non-rotating case, and we want to handle that gracefully. Since the
-        // rotation module knows to treat rotational_period = 0 as effectively disabling
-        // rotation, we'll use that approach.
-
-        if (std::abs(scf_polar_radius - scf_equatorial_radius) / std::abs(scf_equatorial_radius) < 1.e-6) {
-
-            rotational_period = 0.0;
-
+        const Real phi_eq = surface_phi(*this, finest, equator, radius);
+        const Real old_period = rotational_period;
+        if (ratio == 1.0_rt) {
+            rotational_period = 0.0_rt;
         } else {
-
-            Real omegasq = -(phi_A - phi_B) / (psi_A - psi_B);
-
-            if (omegasq < 0.0 && ParallelDescriptor::IOProcessor()) {
-                std::cerr << "Omega squared = " << omegasq << " is negative in the relaxation step; aborting." << std::endl;
-                amrex::Error();
+            // Equal effective potentials at pole and equator determine Omega.
+            const Real phi_pole = surface_phi(*this, finest, pole, radius * ratio);
+            const Real omega2 = 2.0_rt * (phi_eq - phi_pole) / (radius * radius);
+            if (!(omega2 > 0.0_rt)) {
+                amrex::Abort("SCF found a nonpositive squared angular velocity");
             }
-
-            Real omega = std::sqrt(omegasq);
-
-            // Rotational period is 2 pi / omega.
-            // Let's also be sure not to let the period
-            // change by too much in a single iteration.
-
-            rotational_period = amrex::min(1.1_rt * rotational_period,
-                                           amrex::max(0.9_rt * rotational_period,
-                                                      2.0_rt * std::numbers::pi / omega));
-
+            rotational_period = 2.0_rt * std::numbers::pi_v<Real> / std::sqrt(omega2);
         }
+        const Real omega = get_omega();
+        const Real bernoulli = phi_eq - 0.5_rt * omega * omega * radius * radius;
+        Real peak = 0.0_rt;
 
-
-        // Second step is to evaluate the Bernoulli constant.
-
-        Real bernoulli = 0.0;
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-
-            auto geomdata = parent->Geom(lev).data();
-
-            ReduceOps<ReduceOpSum> reduce_op;
-            ReduceData<Real> reduce_data(reduce_op);
-            using ReduceTuple = typename decltype(reduce_data)::Type;
-
-#ifdef _OPENMP
-#pragma omp parallel
+        for (int lev = 0; lev <= finest; ++lev) {
+            auto& star = getLevel(lev);
+            enthalpy[lev].define(star.grids, star.dmap, 1, 0);
+            const auto& phi = star.get_new_data(PhiGrav_Type);
+            const auto gd = star.geom.data();
+            const MultiFab* mask = lev < finest ? &getLevel(lev+1).build_fine_mask() : nullptr;
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
-            for (MFIter mfi((*phi[lev]), TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-
-                const Box& bx = mfi.tilebox();
-
-                auto phi_arr = (*phi[lev])[mfi].array();
-
-                reduce_op.eval(bx, reduce_data,
-                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
-                {
-                    const auto coord = geomdata.Coord();
-
-                    GpuArray<Real, 3> r = {0.0};
-                    position(i, j, k, geomdata, r);
-                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        r[n] -= problem::center[n];
+            for (MFIter mfi(phi, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+                const auto valid = mask ? mask->const_array(mfi) : Array4<const Real>{};
+                const auto potential = phi.const_array(mfi);
+                const auto h = enthalpy[lev].array(mfi);
+                amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                    const auto r = displacement(i, j, k, gd);
+                    const Real r2 = r[0]*r[0] + r[1]*r[1] + r[2]*r[2];
+                    // Outside the oblate star the centrifugal term can make H
+                    // positive again. Exclude that disconnected exterior.
+                    if (r2 > radius * radius || (valid && !valid(i,j,k))) {
+                        h(i,j,k) = 0.0_rt;
+                    } else {
+                        h(i,j,k) = bernoulli - potential(i,j,k)
+                            - rotational_potential(r, get_omega_vec(gd, j), gd.Coord());
                     }
-
-                    Real scale = scf::scale_factor(i, j, k, geomdata, scf_r_A);
-
-                    auto omega = get_omega_vec(geomdata, j);
-                    Real bernoulli_zone = scale * (phi_arr(i,j,k) + rotational_potential(r, omega, coord));
-
-                    return {bernoulli_zone};
                 });
-
             }
-
-            ReduceTuple hv = reduce_data.value();
-            bernoulli += amrex::get<0>(hv);
-
+            peak = std::max(peak, enthalpy[lev].max(0));
+        }
+        if (!(peak > 0.0_rt)) {
+            amrex::Abort("SCF found no positive enthalpy inside the star");
         }
 
-        ParallelDescriptor::ReduceRealSum(bernoulli);
-
-
-
-        // Third step is to construct the enthalpy field and
-        // find the maximum enthalpy for the star.
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-
-            auto geomdata = parent->Geom(lev).data();
-
-            enthalpy[lev]->setVal(0.0);
-
-#ifdef _OPENMP
-#pragma omp parallel
+        ReduceOps<ReduceOpMax> update;
+        ReduceData<Real> data(update);
+        using UpdateTuple = typename decltype(data)::Type;
+        for (int lev = 0; lev <= finest; ++lev) {
+            auto& star = getLevel(lev);
+            auto& state = star.get_new_data(State_Type);
+            const auto gd = star.geom.data();
+            const MultiFab* mask = lev < finest ? &getLevel(lev+1).build_fine_mask() : nullptr;
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
-            for (MFIter mfi((*phi[lev]), TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-
-                const Box& bx = mfi.tilebox();
-
-                auto enthalpy_arr = (*enthalpy[lev])[mfi].array();
-                auto phi_arr = (*phi[lev])[mfi].array();
-
-                amrex::ParallelFor(bx,
-                [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-                {
-                    const auto coord = geomdata.Coord();
-
-                    // The Bernoulli equation says that energy is conserved:
-                    // enthalpy + gravitational potential + rotational potential = const
-                    // We already have the constant, so our goal is to construct the enthalpy field.
-
-                    GpuArray<Real, 3> r = {0.0};
-                    position(i, j, k, geomdata, r);
-                    for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                        r[n] -= problem::center[n];
+            for (MFIter mfi(state, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+                const auto valid = mask ? mask->const_array(mfi) : Array4<const Real>{};
+                const auto s = state.array(mfi);
+                const auto h = enthalpy[lev].const_array(mfi);
+                update.eval(mfi.tilebox(), data,
+                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> UpdateTuple {
+                    if (valid && !valid(i,j,k)) {
+                        return {0.0_rt};
                     }
-
-                    auto omega = get_omega_vec(geomdata, j);
-                    enthalpy_arr(i,j,k) = bernoulli - phi_arr(i,j,k) - rotational_potential(r, omega, coord);
-                });
-
-            }
-
-        }
-
-        Real actual_h_max = 0.0;
-        Real actual_rho_max = 0.0;
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-
-            actual_h_max = std::max(actual_h_max, enthalpy[lev]->max(0));
-            actual_rho_max = std::max(actual_rho_max, state_vec[lev]->max(URHO));
-
-        }
-
-        Real Linf_norm = 0.0;
-
-        // Finally, update the density using the enthalpy field.
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-
-            ReduceOps<ReduceOpMax> reduce_op;
-            ReduceData<Real> reduce_data(reduce_op);
-            using ReduceTuple = typename decltype(reduce_data)::Type;
-
-#ifdef _OPENMP
-#pragma omp parallel
-#endif
-            for (MFIter mfi((*state_vec[lev]), TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-
-                const Box& bx = mfi.tilebox();
-
-                auto enthalpy_arr = (*enthalpy[lev])[mfi].array();
-                auto state_arr = (*state_vec[lev])[mfi].array();
-
-                reduce_op.eval(bx, reduce_data,
-                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
-                {
-                    Real norm = 0.0;
-
-                    // We only want to call the EOS for zones with enthalpy > 0.
-                    // For distances far enough from the center, the rotation
-                    // term can overcome the other terms and make the enthalpy
-                    // spuriously negative. If the enthalpy is negative, we just
-                    // leave the zone alone -- this should be ambient material.
-
-                    if (enthalpy_arr(i,j,k) > 0.0 && state_arr(i,j,k,URHO) > 0.0) {
-
-                        Real old_rho = state_arr(i,j,k,URHO);
-
-                        // Rescale the enthalpy by the maximum allowed value.
-
-                        enthalpy_arr(i,j,k) = target_h_max * (enthalpy_arr(i,j,k) / actual_h_max);
-
-                        eos_t eos_state;
-
-                        eos_state.rho = state_arr(i,j,k,URHO); // Initial guess for the EOS
-                        eos_state.T   = state_arr(i,j,k,UTEMP);
-                        for (int n = 0; n < NumSpec; ++n) {
-                            eos_state.xn[n] = state_arr(i,j,k,UFS+n) / state_arr(i,j,k,URHO);
-                        }
+                    const Real old = s(i,j,k,URHO);
+                    eos_t zone;
+                    zone.T = s(i,j,k,UTEMP);
+                    for (int n = 0; n < NumSpec; ++n) {
+                        zone.xn[n] = s(i,j,k,UFS+n) / old;
+                    }
 #if NAUX_NET > 0
-                        for (int n = 0; n < NumAux; ++n) {
-                            eos_state.aux[n] = state_arr(i,j,k,UFX+n) / state_arr(i,j,k,URHO);
-                        }
-#endif
-                        eos_state.h   = enthalpy_arr(i,j,k);
-
-                        eos(eos_input_th, eos_state);
-
-                        state_arr(i,j,k,URHO)  = eos_state.rho;
-                        state_arr(i,j,k,UTEMP) = eos_state.T;
-                        state_arr(i,j,k,UEINT) = state_arr(i,j,k,URHO) * eos_state.e;
-                        for (int n = 0; n < NumSpec; ++n) {
-                            state_arr(i,j,k,UFS+n) = state_arr(i,j,k,URHO) * eos_state.xn[n];
-                        }
-
-                        state_arr(i,j,k,UMX) = 0.0;
-                        state_arr(i,j,k,UMY) = 0.0;
-                        state_arr(i,j,k,UMZ) = 0.0;
-
-                        state_arr(i,j,k,UEDEN) = state_arr(i,j,k,UEINT);
-
-                        // Convergence test
-
-                        // Zones only participate in this test if they have a density
-                        // that is above a certain fraction of the peak, to avoid
-                        // oscillations in low density zones stalling convergence.
-
-                        Real drho = std::abs(state_arr(i,j,k,URHO) - old_rho) / old_rho;
-
-                        if (state_arr(i,j,k,URHO) / actual_rho_max > 1.0e-3_rt) {
-                            norm = drho;
-                        }
+                    for (int n = 0; n < NumAux; ++n) {
+                        zone.aux[n] = s(i,j,k,UFX+n) / old;
                     }
-
-                    return {norm};
+#endif
+                    zone.rho = invert_barotrope(h(i,j,k) / peak, table, rho_surface, dlogrho);
+                    eos(eos_input_rt, zone);
+                    s(i,j,k,URHO) = zone.rho;
+                    s(i,j,k,UTEMP) = zone.T;
+                    s(i,j,k,UEINT) = zone.rho * zone.e;
+                    s(i,j,k,UEDEN) = s(i,j,k,UEINT);
+                    s(i,j,k,UMX) = 0.0_rt;
+                    s(i,j,k,UMY) = 0.0_rt;
+                    s(i,j,k,UMZ) = 0.0_rt;
+                    for (int n = 0; n < NumSpec; ++n) {
+                        s(i,j,k,UFS+n) = zone.rho * zone.xn[n];
+                    }
+#if NAUX_NET > 0
+                    for (int n = 0; n < NumAux; ++n) {
+                        s(i,j,k,UFX+n) = zone.rho * zone.aux[n];
+                    }
+#endif
+                    return {std::abs(zone.rho - old)};
                 });
-
             }
-
-            ReduceTuple hv = reduce_data.value();
-            Linf_norm = amrex::max(Linf_norm, amrex::get<0>(hv));
-
         }
+        Real delta = amrex::get<0>(data.value());
+        ParallelDescriptor::ReduceRealMax(delta);
+        enthalpy.clear();
 
-        ParallelDescriptor::ReduceRealMax(Linf_norm);
-
-        // Copy state data back to its source, and synchronize it on coarser levels.
-
-        for (int lev = 0; lev <= finest_level; ++lev) {
-            MultiFab::Copy(getLevel(lev).get_new_data(State_Type), (*state_vec[lev]), 0, 0, NUM_STATE, 0);
-            MultiFab::Copy(getLevel(lev).get_new_data(PhiGrav_Type), (*phi[lev]), 0, 0, 1, 0);
+        for (int lev = finest-1; lev >= 0; --lev) {
+            getLevel(lev).avgDown(State_Type);
         }
-
-        for (int lev = finest_level-1; lev >= 0; --lev) {
-            getLevel(lev).avgDown();
-        }
-
-        // Since we've changed the density distribution on the grid, regrid.
-
         if (parent->maxLevel() > 0) {
-            parent->regrid(0, time);
+            parent->regrid(0, state[State_Type].curTime());
         }
 
         // Regridding can add or remove levels and change the grid layout.
@@ -561,133 +348,88 @@ Castro::do_hscf_solve()
         gravity->multilevel_solve_for_new_phi(0, new_finest);
 
         // Use the updated state and solved potential on uncovered cells.
-
-        Real kin_eng = 0.0;
-        Real pot_eng = 0.0;
-        Real int_eng = 0.0;
-        Real mass = 0.0;
-
+        ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum> sums;
+        ReduceData<Real, Real, Real, Real> totals(sums);
+        using SumTuple = typename decltype(totals)::Type;
         for (int lev = 0; lev <= new_finest; ++lev) {
-
-            auto& cs = getLevel(lev);
-            const auto geomdata = cs.Geom().data();
-            const auto& state_new = cs.get_new_data(State_Type);
-            const auto& phi_new = cs.get_new_data(PhiGrav_Type);
+            auto& star = getLevel(lev);
+            const auto& updated = star.get_new_data(State_Type);
+            const auto& phi = star.get_new_data(PhiGrav_Type);
+            const auto gd = star.geom.data();
             const MultiFab* mask = lev < new_finest ? &getLevel(lev+1).build_fine_mask() : nullptr;
-
-            ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum> reduce_op;
-            ReduceData<Real, Real, Real, Real> reduce_data(reduce_op);
-            using ReduceTuple = typename decltype(reduce_data)::Type;
-
-#ifdef _OPENMP
-#pragma omp parallel
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
-            for (MFIter mfi(state_new, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-
-                const Box& bx = mfi.tilebox();
-
-                const auto state_arr = state_new.const_array(mfi);
-                const auto phi_arr = phi_new.const_array(mfi);
-                const auto mask_arr = mask ? mask->const_array(mfi) : Array4<const Real>{};
-
-                reduce_op.eval(bx, reduce_data,
-                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
-                {
-                    Real dM = 0.0, dK = 0.0, dU = 0.0, dE = 0.0;
-
-                    if ((!mask_arr || mask_arr(i,j,k) > 0.0_rt) && state_arr(i,j,k,URHO) > 0.0_rt) {
-                        const auto coord = geomdata.Coord();
-
-                        GpuArray<Real, 3> r = {0.0};
-                        position(i, j, k, geomdata, r);
-                        for (int n = 0; n < AMREX_SPACEDIM; ++n) {
-                            r[n] -= problem::center[n];
-                        }
-
-                        Real dV = geometry_util::volume(i, j, k, geomdata);
-                        dM = state_arr(i,j,k,URHO) * dV;
-
-                        auto omega = get_omega_vec(geomdata, j);
-                        dK = rotational_potential(r, omega, coord) * dM;
-
-                        dU = 0.5_rt * phi_arr(i,j,k) * dM;
-
-                        eos_t eos_state;
-
-                        eos_state.rho = state_arr(i,j,k,URHO);
-                        eos_state.T   = state_arr(i,j,k,UTEMP);
-                        for (int n = 0; n < NumSpec; ++n) {
-                            eos_state.xn[n] = state_arr(i,j,k,UFS+n) / state_arr(i,j,k,URHO);
-                        }
-#if NAUX_NET > 0
-                        for (int n = 0; n < NumAux; ++n) {
-                            eos_state.aux[n] = state_arr(i,j,k,UFX+n) / state_arr(i,j,k,URHO);
-                        }
-#endif
-
-                        eos(eos_input_rt, eos_state);
-
-                        dE = eos_state.p * dV;
+            for (MFIter mfi(updated, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+                const auto valid = mask ? mask->const_array(mfi) : Array4<const Real>{};
+                const auto s = updated.const_array(mfi);
+                const auto potential = phi.const_array(mfi);
+                const auto vol = star.volume.const_array(mfi);
+                sums.eval(mfi.tilebox(), totals,
+                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> SumTuple {
+                    if (valid && !valid(i,j,k)) {
+                        return {0.0_rt, 0.0_rt, 0.0_rt, 0.0_rt};
                     }
-
-                    return {dM, dK, dU, dE};
+                    eos_t zone;
+                    zone.rho = s(i,j,k,URHO);
+                    zone.T = s(i,j,k,UTEMP);
+                    for (int n = 0; n < NumSpec; ++n) {
+                        zone.xn[n] = s(i,j,k,UFS+n) / zone.rho;
+                    }
+#if NAUX_NET > 0
+                    for (int n = 0; n < NumAux; ++n) {
+                        zone.aux[n] = s(i,j,k,UFX+n) / zone.rho;
+                    }
+#endif
+                    eos(eos_input_rt, zone);
+                    const auto r = displacement(i, j, k, gd);
+                    const Real dm = zone.rho * vol(i,j,k);
+                    const Real dK = -rotational_potential(r, get_omega_vec(gd, j), gd.Coord()) * dm;
+                    return {dm, dK, 0.5_rt * potential(i,j,k) * dm, (zone.p - p_surface) * vol(i,j,k)};
                 });
-
             }
-
-            ReduceTuple hv = reduce_data.value();
-            mass += amrex::get<0>(hv);
-            kin_eng += amrex::get<1>(hv);
-            pot_eng += amrex::get<2>(hv);
-            int_eng += amrex::get<3>(hv);
-
         }
-
-        ParallelDescriptor::ReduceRealSum(kin_eng);
-        ParallelDescriptor::ReduceRealSum(pot_eng);
-        ParallelDescriptor::ReduceRealSum(int_eng);
+        auto [mass, kinetic, binding, pressure] = totals.value();
         ParallelDescriptor::ReduceRealSum(mass);
+        ParallelDescriptor::ReduceRealSum(kinetic);
+        ParallelDescriptor::ReduceRealSum(binding);
+        ParallelDescriptor::ReduceRealSum(pressure);
+        const Real virial = std::abs(2.0_rt * kinetic + binding + 3.0_rt * pressure) / std::abs(binding);
+        const Real scale = eos_table.h_max / peak;
+        const Real period_change = ratio == 1.0_rt ? 0.0_rt : std::abs(old_period / rotational_period - 1.0_rt);
+        const Real residual = delta / scf_maximum_density;
 
-        Real virial_error = std::abs(2.0 * kin_eng + pot_eng + 3.0 * int_eng) / std::abs(pot_eng);
+        Print() << "   Relaxation iterations completed: " << iter << "\n"
+                << "   Maximum density change / peak density: " << residual << "\n"
+                << "   Enthalpy scale: " << scale << "\n"
+                << "   Equatorial radius (cm): " << radius << "\n"
+                << "   Rotational period (s): " << rotational_period << "\n"
+                << "   Kinetic energy: " << kinetic << "\n"
+                << "   Potential energy: " << binding << "\n"
+                << "   Pressure integral above ambient: " << pressure << "\n"
+                << "   Virial error: " << virial << "\n"
+                << "   Mass: " << mass / C::M_solar << " solar masses\n";
 
-        // Now check to see if we're converged.
-
-        int is_relaxed = 0;
-
-        if (Linf_norm < scf_relax_tol) {
-            is_relaxed = 1;
+        if (residual < scf_relax_tol && period_change < scf_relax_tol &&
+            std::abs(scale - 1.0_rt) < scf_relax_tol) {
+            Print() << "  Relaxation completed!\n";
+            return;
         }
 
-        if (ParallelDescriptor::IOProcessor()) {
-
-            // Grab the value for the solar mass.
-
-            std::cout << std::endl << std::endl;
-            std::cout << "   Relaxation iterations completed: " << ctr << std::endl;
-            std::cout << "   L-infinity norm of residual (relative to old state): " << Linf_norm << std::endl;
-            std::cout << "   Rotational period (s): " << rotational_period << std::endl;
-            std::cout << "   Kinetic energy: " << kin_eng << std::endl;
-            std::cout << "   Potential energy: " << pot_eng << std::endl;
-            std::cout << "   Internal energy: " << int_eng << std::endl;
-            std::cout << "   Virial error: " << virial_error << std::endl;
-            std::cout << "   Mass: " << mass / C::M_solar << " solar masses" << std::endl;
-
-            if (is_relaxed == 1) {
-                std::cout << "  Relaxation completed!" << std::endl;
-            }
-
-            std::cout << std::endl << std::endl;
-
+        // At fixed shape and central density the potential scales as R^2.
+        // Wait until the change in the scale estimate is small compared
+        // with the correction. Repeated corrections while the density is
+        // still responding to the previous radius can overshoot the box.
+        constexpr Real settling_fraction = 0.1_rt;
+        if (previous_scale > 0.0_rt &&
+            std::abs(scale - previous_scale) < settling_fraction * std::abs(scale - 1.0_rt)) {
+            radius *= std::sqrt(scale);
+            previous_scale = 0.0_rt;
+        } else {
+            previous_scale = scale;
         }
-
-        if (is_relaxed == 1) {
-            break;
-        }
-
-        ctr++;
-
     }
-
+    amrex::Abort("SCF failed to converge within castro.scf_max_iterations");
 }
 #endif
 #endif
