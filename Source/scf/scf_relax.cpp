@@ -1,3 +1,4 @@
+#include <limits>
 #include <numbers>
 
 #include <Castro.H>
@@ -12,83 +13,9 @@ using namespace amrex;
 
 namespace {
 
-    // Along an isotherm at fixed composition, dH = dP/rho = P_rho d(log rho).
-    // Thermodynamic enthalpy e + P/rho would also include T ds.
-    struct Barotrope {
-        static constexpr int intervals = 4096;
-        Real rho_surface;
-        Real dlogrho;
-        Real surface_pressure;
-        Real h_max;
-        Gpu::DeviceVector<Real> enthalpy{};
-
-        Barotrope (const MultiFab& state, const Box& domain, Real rho_max)
-            : rho_surface(state.min(URHO)),
-              enthalpy(intervals + 1)
-        {
-            if (!(rho_surface > 0 && rho_surface < rho_max)) {
-                amrex::Abort("SCF requires an ambient density between zero and the peak density");
-            }
-
-            dlogrho = std::log(rho_max / rho_surface) / intervals;
-
-            // The initial model supplies uniform temperature and mass fractions.
-            const auto& iv = domain.smallEnd();
-            FArrayBox sample(Box(iv, iv), NUM_STATE, The_Pinned_Arena());
-            state.copyTo(sample);
-            Gpu::streamSynchronize();
-            eos_t eos_state;
-            eos_state.T = sample(iv, UTEMP);
-            for (int n = 0; n < NumSpec; ++n) {
-                eos_state.xn[n] = sample(iv, UFS+n) / sample(iv, URHO);
-            }
-#if NAUX_NET > 0
-            for (int n = 0; n < NumAux; ++n) {
-                eos_state.aux[n] = sample(iv, UFX+n) / sample(iv, URHO);
-            }
-#endif
-            Vector<Real> h(intervals + 1, 0.0_rt);
-            Real prev = 0.0_rt;
-            for (int n = 0; n <= intervals; ++n) {
-                eos_state.rho = rho_surface * std::exp(n * dlogrho);
-                eos(eos_input_rt, eos_state);
-                if (!(eos_state.dpdr > 0) || !std::isfinite(eos_state.dpdr)) {
-                    amrex::Abort("SCF requires positive isothermal compressibility");
-                }
-                if (n == 0) {
-                    surface_pressure = eos_state.p;
-                } else {
-                    h[n] = h[n-1] + 0.5_rt * dlogrho * (prev + eos_state.dpdr);
-                }
-                prev = eos_state.dpdr;
-            }
-            h_max = h.back();
-            for (auto& value : h) {
-                value /= h_max;
-            }
-            Gpu::copy(Gpu::hostToDevice, h.begin(), h.end(), enthalpy.begin());
-        }
+    struct scf_eos_t : eos_t {
+        bool converged{};
     };
-
-    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-    Real invert_barotrope (Real h, const Real* table, Real rho_surface, Real dlogrho)
-    {
-        if (h <= 0.0_rt) {
-            return rho_surface;
-        }
-        int lo = 0;
-        int hi = Barotrope::intervals;
-        while (hi - lo > 1) {
-            const int mid = (lo + hi) / 2;
-            if (table[mid] < h) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        const Real fraction = (h - table[lo]) / (table[hi] - table[lo]);
-        return rho_surface * std::exp((lo + fraction) * dlogrho);
-    }
 
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
     GpuArray<Real, 3> displacement (int i, int j, int k, const GeometryData& geomdata)
@@ -211,11 +138,45 @@ Castro::do_hscf_solve()
         amrex::Abort("SCF requires positive tolerance and iteration limit");
     }
 
-    const Barotrope eos_table(get_new_data(State_Type), geom.Domain(), scf_maximum_density);
-    const auto* table = eos_table.enthalpy.data();
-    const Real rho_surface = eos_table.rho_surface;
-    const Real dlogrho = eos_table.dlogrho;
-    const Real p_surface = eos_table.surface_pressure;
+    const auto& initial = get_new_data(State_Type);
+    const Real rho_surface = initial.min(URHO);
+    if (!(rho_surface > 0 && rho_surface < scf_maximum_density)) {
+        amrex::Abort("SCF requires an ambient density between zero and the peak density");
+    }
+
+    // The initial model supplies uniform temperature and mass fractions.
+    const auto& iv = geom.Domain().smallEnd();
+    FArrayBox sample(Box(iv, iv), NUM_STATE, The_Pinned_Arena());
+    initial.copyTo(sample);
+    Gpu::streamSynchronize();
+    eos_t eos_state;
+    eos_state.T = sample(iv, UTEMP);
+    for (int n = 0; n < NumSpec; ++n) {
+        eos_state.xn[n] = sample(iv, UFS+n) / sample(iv, URHO);
+    }
+#if NAUX_NET > 0
+    for (int n = 0; n < NumAux; ++n) {
+        eos_state.aux[n] = sample(iv, UFX+n) / sample(iv, URHO);
+    }
+#endif
+
+    // At fixed composition dg = dP/rho - s dT. For a cold EOS, dh = dP/rho.
+    const bool use_gibbs = is_input_valid(eos_input_tg);
+    const Real temperature = eos_state.T;
+    eos_state.rho = rho_surface;
+    eos(eos_input_rt, eos_state);
+    const Real p_surface = eos_state.p;
+    const Real surface = use_gibbs ? eos_state.g : eos_state.h;
+
+    eos_state.rho = scf_maximum_density;
+    eos(eos_input_rt, eos_state);
+    if (!use_gibbs && (!is_input_valid(eos_input_th) || eos_state.dsdr != 0.0_rt)) {
+        amrex::Abort("Isothermal SCF requires (T,g) or a cold EOS supporting (T,h)");
+    }
+    const Real h_max = (use_gibbs ? eos_state.g : eos_state.h) - surface;
+    if (!(h_max > 0.0_rt)) {
+        amrex::Abort("SCF requires a positive enthalpy difference");
+    }
 
     Real previous_scale = 0.0_rt;
     for (int iter = 1; iter <= scf_max_iterations; ++iter) {
@@ -301,8 +262,8 @@ Castro::do_hscf_solve()
                         return {0.0_rt};
                     }
                     const Real old = s(i,j,k,URHO);
-                    eos_t zone;
-                    zone.T = s(i,j,k,UTEMP);
+                    scf_eos_t zone;
+                    zone.T = temperature;
                     for (int n = 0; n < NumSpec; ++n) {
                         zone.xn[n] = s(i,j,k,UFS+n) / old;
                     }
@@ -311,8 +272,23 @@ Castro::do_hscf_solve()
                         zone.aux[n] = s(i,j,k,UFX+n) / old;
                     }
 #endif
-                    zone.rho = invert_barotrope(h(i,j,k) / peak, table, rho_surface, dlogrho);
-                    eos(eos_input_rt, zone);
+                    const Real H = h_max * (h(i,j,k) / peak);
+                    if (H <= 0.0_rt) {
+                        zone.rho = rho_surface;
+                        eos(eos_input_rt, zone);
+                    } else {
+                        zone.rho = old;
+                        if (use_gibbs) {
+                            zone.g = surface + H;
+                            eos(eos_input_tg, zone);
+                        } else {
+                            zone.h = surface + H;
+                            eos(eos_input_th, zone);
+                        }
+                        if (!zone.converged) {
+                            return {std::numeric_limits<Real>::max()};
+                        }
+                    }
                     s(i,j,k,URHO) = zone.rho;
                     s(i,j,k,UTEMP) = zone.T;
                     s(i,j,k,UEINT) = zone.rho * zone.e;
@@ -334,6 +310,9 @@ Castro::do_hscf_solve()
         }
         Real delta = amrex::get<0>(data.value());
         ParallelDescriptor::ReduceRealMax(delta);
+        if (delta == std::numeric_limits<Real>::max()) {
+            amrex::Abort("SCF density inversion failed to converge");
+        }
         enthalpy.clear();
 
         for (int lev = finest-1; lev >= 0; --lev) {
@@ -395,7 +374,7 @@ Castro::do_hscf_solve()
         ParallelDescriptor::ReduceRealSum(binding);
         ParallelDescriptor::ReduceRealSum(pressure);
         const Real virial = std::abs(2.0_rt * kinetic + binding + 3.0_rt * pressure) / std::abs(binding);
-        const Real scale = eos_table.h_max / peak;
+        const Real scale = h_max / peak;
         const Real period_change = ratio == 1.0_rt ? 0.0_rt : std::abs(old_period / rotational_period - 1.0_rt);
         const Real residual = delta / scf_maximum_density;
 
