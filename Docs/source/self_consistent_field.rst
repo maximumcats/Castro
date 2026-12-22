@@ -156,8 +156,20 @@ simultaneously. These are the largest absolute density change divided by
 :math:`\rho_0`, the fractional change in rotation period for a rotating star,
 and the absolute deviation of the scale factor from unity.
 
-The ``scf_reference.py`` script in ``Exec/scf_tests/single_star`` compares
-spherical models against the analytic index-one polytrope or an independent
-hydrostatic integration for Helmholtz. Run it with the Castro executable
-and ``--model polytrope`` or ``--model helmholtz``, respectively. With
-Helmholtz, add ``--rotation`` to check a rotating star as well.
+Checking a single star
+----------------------
+
+In ``Exec/scf_tests/single_star``, set ``problem.check_scf_solution=1`` to
+check the converged model in C++. The ``inputs_helm_nonrotating.test``
+case enables this check. For a spherical Helmholtz model the test integrates
+hydrostatic balance using the EOS pressure derivative at fixed temperature.
+For an index-one polytrope it uses the analytic Lane-Emden mass and radius.
+The relative errors in mass and radius and the virial error must each be
+below 1%. Rotating models check the virial error, period, kinetic energy,
+and gravitational binding energy.
+
+To compare uniform grids, run ``inputs_helm_nonrotating.test`` with
+``amr.max_level=0 castro.scf_relax_tol=1.e-6`` and set ``amr.n_cell`` to
+``32 32 32`` and then ``64 64 64``. For the analytic test, build with
+``EOS_DIR=polytrope`` and add ``eos.polytrope_gamma=2 eos.polytrope_K=4.249e10``
+to both runs.

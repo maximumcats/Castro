@@ -11,6 +11,10 @@ using namespace amrex;
 #ifdef GRAVITY
 #ifdef ROTATION
 
+#if __has_include(<problem_scf_check.H>)
+#include <problem_scf_check.H>
+#endif
+
 namespace {
 
     struct scf_eos_t : eos_t {
@@ -51,20 +55,32 @@ namespace {
             if (!phi.boxArray().contains(stencil)) {
                 continue;
             }
-            FArrayBox values(stencil, 1, The_Pinned_Arena());
-            phi.copyTo(values);
-            Gpu::streamSynchronize();
-            Real result = 0.0_rt;
-            for (int corner = 0; corner < (1 << AMREX_SPACEDIM); ++corner) {
-                IntVect iv = lower;
-                Real weight = 1.0_rt;
-                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-                    const int offset = (corner >> d) & 1;
-                    iv[d] += offset;
-                    weight *= offset ? frac[d] : 1.0_rt - frac[d];
+            ReduceOps<ReduceOpSum> reduce_op;
+            ReduceData<Real> reduce_data(reduce_op);
+            using ReduceTuple = typename decltype(reduce_data)::Type;
+
+            for (MFIter mfi(phi, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+                const Box bx = mfi.tilebox() & stencil;
+                if (!bx.ok()) {
+                    continue;
                 }
-                result += weight * values(iv, 0);
+
+                const auto phi_arr = phi.const_array(mfi);
+
+                reduce_op.eval(bx, reduce_data,
+                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
+                {
+                    const IntVect iv(AMREX_D_DECL(i, j, k));
+                    Real weight = 1.0_rt;
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        weight *= iv[d] == lower[d] ? 1.0_rt - frac[d] : frac[d];
+                    }
+                    return {weight * phi_arr(i,j,k)};
+                });
             }
+
+            Real result = amrex::get<0>(reduce_data.value());
+            ParallelDescriptor::ReduceRealSum(result);
             return result;
         }
         amrex::Abort("SCF surface interpolation stencil lies outside the domain");
@@ -138,42 +154,79 @@ Castro::do_hscf_solve()
         amrex::Abort("SCF requires positive tolerance and iteration limit");
     }
 
-    const auto& initial = get_new_data(State_Type);
-    const Real rho_surface = initial.min(URHO);
+    const auto& state_new = get_new_data(State_Type);
+    // Regridding can recompute UTEMP from the interpolated energy.
+    // Keep the initial isotherm fixed throughout relaxation.
+    const Real temperature = state_new.max(UTEMP);
+    const Real rho_surface = state_new.min(URHO);
     if (!(rho_surface > 0 && rho_surface < scf_maximum_density)) {
         amrex::Abort("SCF requires an ambient density between zero and the peak density");
     }
 
-    // The initial model supplies uniform temperature and mass fractions.
-    const auto& iv = geom.Domain().smallEnd();
-    FArrayBox sample(Box(iv, iv), NUM_STATE, The_Pinned_Arena());
-    initial.copyTo(sample);
-    Gpu::streamSynchronize();
-    eos_t eos_state;
-    eos_state.T = sample(iv, UTEMP);
-    for (int n = 0; n < NumSpec; ++n) {
-        eos_state.xn[n] = sample(iv, UFS+n) / sample(iv, URHO);
+    // The temperature and composition supplied by initdata are uniform,
+    // so we only need to do this reduction on the coarse level.
+    // At fixed temperature dg = dP/rho. For a cold EOS dh = dP/rho.
+    const bool use_gibbs = is_input_valid(eos_input_tg);
+    if (!use_gibbs && !is_input_valid(eos_input_th)) {
+        amrex::Abort("SCF requires (T,g) or a cold EOS supporting (T,h)");
     }
+
+    Real h_max, surface, p_surface;
+    {
+        ReduceOps<ReduceOpMax, ReduceOpMax, ReduceOpMax> reduce_op;
+        ReduceData<Real, Real, Real> reduce_data(reduce_op);
+        using ReduceTuple = typename decltype(reduce_data)::Type;
+
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+        for (MFIter mfi(state_new, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+
+            const Box& bx = mfi.tilebox();
+
+            const auto state_arr = state_new.const_array(mfi);
+
+            reduce_op.eval(bx, reduce_data,
+            [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
+            {
+                eos_t eos_state;
+
+                eos_state.rho = castro::scf_maximum_density;
+                eos_state.T   = state_arr(i,j,k,UTEMP);
+                for (int n = 0; n < NumSpec; ++n) {
+                    eos_state.xn[n] = state_arr(i,j,k,UFS+n) / state_arr(i,j,k,URHO);
+                }
 #if NAUX_NET > 0
-    for (int n = 0; n < NumAux; ++n) {
-        eos_state.aux[n] = sample(iv, UFX+n) / sample(iv, URHO);
-    }
+                for (int n = 0; n < NumAux; ++n) {
+                    eos_state.aux[n] = state_arr(i,j,k,UFX+n) / state_arr(i,j,k,URHO);
+                }
 #endif
 
-    // At fixed composition dg = dP/rho - s dT. For a cold EOS, dh = dP/rho.
-    const bool use_gibbs = is_input_valid(eos_input_tg);
-    const Real temperature = eos_state.T;
-    eos_state.rho = rho_surface;
-    eos(eos_input_rt, eos_state);
-    const Real p_surface = eos_state.p;
-    const Real surface = use_gibbs ? eos_state.g : eos_state.h;
+                eos(eos_input_rt, eos_state);
 
-    eos_state.rho = scf_maximum_density;
-    eos(eos_input_rt, eos_state);
-    if (!use_gibbs && (!is_input_valid(eos_input_th) || eos_state.dsdr != 0.0_rt)) {
-        amrex::Abort("Isothermal SCF requires (T,g) or a cold EOS supporting (T,h)");
+                if (!use_gibbs && eos_state.dsdr != 0.0_rt) {
+                    amrex::Abort("SCF requires (T,g) for a thermal EOS");
+                }
+                const Real target = use_gibbs ? eos_state.g : eos_state.h;
+
+                eos_state.rho = rho_surface;
+                eos(eos_input_rt, eos_state);
+                const Real ambient = use_gibbs ? eos_state.g : eos_state.h;
+
+                return {target - ambient, ambient, eos_state.p};
+            });
+        }
+
+        const auto hv = reduce_data.value();
+        h_max = amrex::get<0>(hv);
+        surface = amrex::get<1>(hv);
+        p_surface = amrex::get<2>(hv);
     }
-    const Real h_max = (use_gibbs ? eos_state.g : eos_state.h) - surface;
+
+    ParallelDescriptor::ReduceRealMax(h_max);
+    ParallelDescriptor::ReduceRealMax(surface);
+    ParallelDescriptor::ReduceRealMax(p_surface);
+
     if (!(h_max > 0.0_rt)) {
         amrex::Abort("SCF requires a positive enthalpy difference");
     }
@@ -391,6 +444,10 @@ Castro::do_hscf_solve()
 
         if (residual < scf_relax_tol && period_change < scf_relax_tol &&
             std::abs(scale - 1.0_rt) < scf_relax_tol) {
+#if __has_include(<problem_scf_check.H>)
+            problem_scf_check(*this, new_finest, radius, mass, rotational_period,
+                              kinetic, binding, virial);
+#endif
             Print() << "  Relaxation completed!\n";
             return;
         }
