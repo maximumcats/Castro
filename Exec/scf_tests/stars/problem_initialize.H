@@ -21,6 +21,19 @@ void problem_initialize ()
         problem::scale[n] = 1.0_rt;
     }
 
+#if AMREX_SPACEDIM == 2 && !defined(AMREX_USE_GPU)
+    if (amrex::ParmParse("problem").queryarr("trial_density", problem::trial_density)) {
+        amrex::Vector<int> shape;
+        amrex::ParmParse("amr").getarr("n_cell", shape, 0, 2);
+        int finest = 0;
+        amrex::ParmParse("amr").query("max_level", finest);
+        if (castro::do_scf_initial_model || finest != 0 || problem::nstars != 1 ||
+            problem::trial_density.size() != shape[0]*shape[1]) {
+            amrex::Abort("trial_density requires a single uniform-grid star with SCF disabled and one density per cell");
+        }
+    }
+#endif
+
     if (!castro::do_scf_initial_model) {
         return;
     }

@@ -7,6 +7,13 @@
 #include <Castro_util.H>
 #include <numbers>
 
+#if AMREX_SPACEDIM == 2 && !defined(AMREX_USE_GPU)
+namespace problem {
+    // Optional radial-index-fastest density field for discrete equilibrium trials.
+    inline amrex::Vector<Real> trial_density;
+}
+#endif
+
 AMREX_GPU_HOST_DEVICE AMREX_INLINE
 scf::Position seed_position (int i, int j, int k, const GeometryData& geomdata)
 {
@@ -46,6 +53,13 @@ void problem_initialize_state_data (int i, int j, int k, Array4<Real> const& sta
     const auto pos = seed_position(i, j, k, geomdata);
     const int star = scf::nearest_star(pos, problem::initial_centers, problem::nstars);
     state(i,j,k,URHO) = problem::ambient_dens + problem::scale[star] * seed_density(pos, star);
+
+#if AMREX_SPACEDIM == 2 && !defined(AMREX_USE_GPU)
+    if (!problem::trial_density.empty()) {
+        const auto domain = geomdata.Domain();
+        state(i,j,k,URHO) = problem::trial_density[domain.index(amrex::IntVect(i,j))];
+    }
+#endif
 
     state(i,j,k,UMX) = 0.0_rt;
     state(i,j,k,UMY) = 0.0_rt;
