@@ -11,6 +11,7 @@ matplotlib.use("agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from scf_residual import response, snapshot, weights
 from run_scf import (BINARY_PERIOD, EXEC, PERIOD_FRACTION, SPIN_PERIOD, STARS,
                      orbit_case, orbit_diagnostics, run)
 
@@ -74,51 +75,15 @@ def measure(path, rz, stop_time, intervals):
 
 def first_step(path, rz):
     """Mass-weighted velocity response of the fluid initially above ambient."""
-    import yt
-
-    yt.set_log_level(40)
-
-    def snapshot(step):
-        ds = yt.load(str(path / f"plt{step:05d}"))
-        # Use the native grid when possible. A covering grid can round its
-        # outer edge beyond the nonperiodic domain on the 56-cell mesh.
-        if ds.index.num_grids == 1:
-            grid = ds.index.grids[0]
-        else:
-            grid = ds.covering_grid(0, ds.domain_left_edge, ds.domain_dimensions)
-        rho = grid["boxlib", "density"].d
-        vel = np.stack([grid["boxlib", axis + "mom"].d / rho for axis in "xyz"])
-        return float(ds.current_time.to_value("s")), rho, vel, float(ds.domain_width[0].to_value("cm"))
-
-    t0, rho, v0, width = snapshot(0)
-    dt, final, v1, _ = snapshot(1)
-    if t0 != 0 or dt <= 0 or np.any(v0):
+    before = snapshot(path, 0)
+    if before.time != 0 or np.any(before.momentum):
         raise ValueError(f"Expected an initially stationary rotating-frame model in {path}")
-    acc = (v1 - v0) / dt
-    # Common volume factors cancel. In R-Z an annulus has volume proportional to R.
-    volume = 1.0
-    if rz:
-        radius = (np.arange(len(rho)) + 0.5)[:, None, None] * (width / len(rho))
-        volume = radius
-    mass = (rho - rho.min()) * volume
-    total = mass.sum()
-    rms2 = (mass * np.sum(acc**2, axis=0)).sum() / total
-    if rz:
-        # Only axial acceleration survives the azimuthal average.
-        bulk2 = ((mass * acc[1]).sum() / total)**2
-    else:
-        # Split the equal-mass pair at the initial midplane between the stars.
-        bulk2 = 0.0
-        for side in (slice(None, len(rho) // 2), slice(len(rho) // 2, None)):
-            dm = mass[side]
-            force = (dm * acc[:, side]).sum(axis=(1, 2, 3))
-            bulk2 += force.dot(force) / (dm.sum() * total)
-    data = {"period_fraction": dt / (SPIN_PERIOD if rz else BINARY_PERIOD), "dt_s": dt,
-            "rms_cm_s2": np.sqrt(rms2), "bulk_cm_s2": np.sqrt(bulk2),
-            "internal_cm_s2": np.sqrt(rms2 - bulk2),
-            "density_l1_pct_per_s": 100 * (volume * abs(final - rho)).sum() / (total * dt)}
+    data = response(before, snapshot(path, 1), rz)
+    data["period_fraction"] = data["dt_s"] / (SPIN_PERIOD if rz else BINARY_PERIOD)
     if rz:
         # A spherical model balances pressure and gravity alone.
+        mass, radius = weights(before, rz)
+        total = mass.sum()
         omega = 2 * np.pi / SPIN_PERIOD
         data["centrifugal_rms_cm_s2"] = omega**2 * np.sqrt((mass * radius**2).sum() / total)
     return data

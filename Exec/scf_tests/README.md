@@ -304,3 +304,58 @@ original profile onto the deformed star. This avoids accumulating numerical
 mixing over iterations, but a coarse base grid can broaden an interface.
 To check this at the same finest spacing, use `n=48`, `amr.max_level=1`,
 `amr.ref_ratio=2` and `amr.refine.density.value_greater=1.e4`.
+
+## Measuring self-consistency under a Castro update
+
+For a stationary model in the rotating frame, an undamped timestep should
+leave the conserved fields unchanged. The experiment in
+[relaxation.py](analysis/relaxation.py) uses the same test for every
+candidate, including the initial model. For a fixed timestep and Castro
+update operator $A$, [scf_residual.py](analysis/scf_residual.py) evaluates
+the signed fields
+
+$$
+R(U) = \frac{A_{\Delta t}(U)-U}{\Delta t}, \qquad
+U = (\rho,\rho\mathbf{u})
+$$
+
+where Castro advances the full state, including energy and gravity, and
+we select the density and momentum components of the resulting change.
+A solver can use these fields before taking any norms. Mass, composition,
+thermal structure and the requested rotation period remain independent
+constraints. Small residuals alone cannot select the desired star.
+
+The experiment starts from two checkpoints. In R-Z these are the spherical
+and rotating SCF solutions. In 3D they are spherical stellar models and
+a jointly relaxed SCF binary. Each candidate gets its own restart directory.
+One branch evolves with a spatially uniform implicit sponge targeting zero
+rotating-frame velocity. A control evolves for exactly the same time with
+the sponge off. Both branches keep the rotation period fixed. Each probe
+restarts from the candidate for one step with damping disabled.
+
+From `Exec/scf_tests`, run the following with the Helmholtz executables
+built above. Use a fresh output directory per experiment.
+
+```sh
+python analysis/relaxation.py stars/CastroHelmRZ.ex spin_relax --rz --n 64 --steps 500 --dt 0.02 --tau 1
+python analysis/relaxation.py ../science/wdmerger/CastroBinary.ex pair_relax --n 48 --steps 24 --dt 0.01 --tau 0.2
+python analysis/relaxation.py ../science/wdmerger/CastroBinary.ex shell_relax --stratified --n 64 --steps 8 --dt 0.01 --tau 0.05
+```
+
+Times are in seconds. Choose a stable fixed step for the grid and model.
+Append `--analyze-only` to repeat the measurements on saved plotfiles.
+The stratified case also saves pressure and species for inspecting the
+envelope. The 3D measurements assume the stars remain on opposite sides
+of the plane at x = 0.
+
+Compare the rows in `response.csv` within each run. The RMS speed,
+mass-weighted temperature and peak density describe the candidate before
+the probe. The acceleration columns measure the velocity change over the
+probe, accounting for the change in density when converting momentum to
+velocity. The density column sums absolute density changes over volume
+and normalizes by the mass above ambient and the probe duration. Check
+both speed and density drift since an oscillating star can have low
+instantaneous acceleration.
+
+These are ordinary evolution checkpoints at elapsed simulation time.
+This experiment does not reset the clock or change production initialization.
