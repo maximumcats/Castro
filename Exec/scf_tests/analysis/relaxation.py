@@ -55,13 +55,20 @@ def advance(args, state, name, steps, options):
     return path, end
 
 
-def damped_evolution(args, seed):
+def damped_evolution(args, seed, isothermal=False):
     """Use the same implicit damping throughout the rotating frame."""
-    return advance(args, seed, "damped", args.steps, [
+    options = [
         "castro.do_sponge=1", "castro.sponge_implicit=1",
         "castro.sponge_lower_radius=0", "castro.sponge_upper_radius=1",
         "castro.sponge_lower_factor=1", "castro.sponge_upper_factor=1",
-        f"castro.sponge_timescale={args.tau}"])
+        f"castro.sponge_timescale={args.tau}"]
+    if isothermal:
+        # Only on restart, extend the ambient temperature clamp over the full
+        # density range of these tests. The original inputs govern the probe.
+        options += ["castro.clamp_ambient_temp=1", "castro.ambient_safety_factor=1.e15"]
+        if args.rz:
+            options += ["castro.ambient_density=1.e-4", "castro.ambient_temp=3.e6"]
+    return advance(args, seed, "isothermal" if isothermal else "damped", args.steps, options)
 
 
 def probe(args, state):
@@ -71,15 +78,25 @@ def probe(args, state):
 def measure(args, seed, candidate, trial):
     """Apply identical diagnostics to any candidate and its undamped successor."""
     before = snapshot(*candidate, temperature=True)
-    data = response(before, snapshot(*trial), args.rz)
+    after = snapshot(*trial, temperature=True)
+    data = response(before, after, args.rz)
     if not np.isclose(data["dt_s"], args.dt) or not np.isclose(before.time, candidate[1] * args.dt):
         raise ValueError("Timesteps differ from the requested fixed step")
     mass, _ = weights(before, args.rz)
+    final_mass, _ = weights(after, args.rz)
+    target = 3.e6 if args.rz else 1.e7
+    if candidate[1] and candidate[0].name == "isothermal" and not np.allclose(before.temperature, target):
+        raise ValueError("The isothermal constraint did not cover the full grid")
+    delta_temp = np.abs(after.temperature - before.temperature)
+    data["probe_abs_delta_temp_K"] = np.average(delta_temp, weights=mass)
+    data["probe_mean_temp_K"] = np.average(after.temperature, weights=final_mass)
     if not args.rz:
-        # A thermal excursion in one component can dominate a binary average.
-        for label, dm, temp in zip(("primary", "secondary"), np.split(mass, 2),
-                                   np.split(before.temperature, 2)):
-            data[f"{label}_temp_K"] = np.average(temp, weights=dm)
+        # The mean can hide heating in one star and cooling in the other.
+        middle = len(mass) // 2
+        for label, side in (("primary", slice(None, middle)), ("secondary", slice(middle, None))):
+            data[f"{label}_probe_abs_delta_temp_K"] = np.average(delta_temp[side], weights=mass[side])
+            data[f"{label}_temp_K"] = np.average(before.temperature[side], weights=mass[side])
+            data[f"{label}_probe_temp_K"] = np.average(after.temperature[side], weights=final_mass[side])
     velocity = before.momentum / before.density
     return dict(seed=seed, method="initial" if candidate[1] == 0 else candidate[0].name,
                 time_s=before.time, rms_speed_cm_s=np.sqrt(np.average((velocity**2).sum(axis=0), weights=mass)),
@@ -89,8 +106,17 @@ def measure(args, seed, candidate, trial):
 def candidates(args, seed):
     """Generate trial states independently of the operator used to evaluate them."""
     yield seed
+    if args.probe_only:
+        return
+    if args.analyze_only:
+        for name in ("damped", "undamped", "isothermal"):
+            if name != "isothermal" or args.isothermal:
+                yield seed[0] / name, args.steps
+        return
     yield damped_evolution(args, seed)
     yield advance(args, seed, "undamped", args.steps, ["castro.do_sponge=0"])
+    if args.isothermal:
+        yield damped_evolution(args, seed, isothermal=True)
 
 
 def main(args):
@@ -99,12 +125,8 @@ def main(args):
     rows = []
     for scf in (False, True):
         name = "scf" if scf else "spherical"
-        path = args.output / name
-        if args.analyze_only:
-            states = [(path, 0), (path / "damped", args.steps), (path / "undamped", args.steps)]
-        else:
-            states = candidates(args, initialize(args, scf))
-        for state in states:
+        seed = (args.output / name, 0) if args.analyze_only else initialize(args, scf)
+        for state in candidates(args, seed):
             trial = (state[0] / "probe", state[1]+1) if args.analyze_only else probe(args, state)
             row = measure(args, name, state, trial)
             rows.append(row)
@@ -127,6 +149,9 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=64)
     parser.add_argument("--dt", type=float, default=0.01)
     parser.add_argument("--tau", type=float, default=0.2)
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--isothermal", action="store_true", help="also damp at fixed temperature")
+    experiment.add_argument("--probe-only", action="store_true", help="only measure the initial models")
     parser.add_argument("--analyze-only", action="store_true")
     args = parser.parse_args()
     if args.steps < 1 or args.dt <= 0 or args.tau <= 0:

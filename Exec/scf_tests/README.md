@@ -359,3 +359,40 @@ instantaneous acceleration.
 
 These are ordinary evolution checkpoints at elapsed simulation time.
 This experiment does not reset the clock or change production initialization.
+
+### Testing a thermal constraint
+
+Add `--isothermal` to any relaxation run to compare damping alone with
+damping at the initial temperature. For example, use the 80 s stratified
+pair to check whether an apparent improvement survives release of the
+thermal constraint.
+
+```sh
+python analysis/relaxation.py ../science/wdmerger/CastroBinary.ex shell_thermal \
+    --stratified --n 64 --steps 8 --dt 0.01 --tau 0.05 --isothermal
+```
+
+On the damped restart only, the experiment extends Castro's ambient
+temperature clamp over the entire grid. At each temperature recovery
+Castro recomputes internal and total energy at the local density and
+composition with the prescribed temperature (10 MK in the binary, 3 MK
+in R-Z). This exchanges energy with an implicit thermal reservoir.
+The large ambient safety factor belongs only on this restart because it
+also affects the construction of the initial stars. The probe reads the
+original inputs with the usual treatment of the ambient medium.
+
+Use `--probe-only` to isolate the response of the original models to a
+single physical step at a common timestep across resolutions.
+
+```sh
+for n in 64 80 96; do
+    python analysis/relaxation.py ../science/wdmerger/CastroBinary.ex "shell_probe_${n}" \
+        --stratified --n "$n" --dt 0.01 --probe-only
+done
+```
+
+In `response.csv`, compare each star's mean temperature before and after
+the probe. The `probe_abs_delta_temp_K` columns average the absolute
+cellwise temperature change with the pre-probe mass weights. This reveals
+simultaneous heating and cooling that can cancel in the mean. These are
+Eulerian measurements, so advection can also contribute.
