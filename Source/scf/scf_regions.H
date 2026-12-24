@@ -17,6 +17,7 @@ namespace scf {
 
     struct Region {
         Real target_mass{};
+        GpuArray<Real, NumSpec> target_species_mass{};
         Position center{};
         Real bernoulli{};
         scf_eos_t surface{};
@@ -25,6 +26,29 @@ namespace scf {
         Real volume{};
         Real edge{};
     };
+
+    /// A single composition can preserve the inventory only when its mass
+    /// fractions agree with the mass-weighted fractions of the initial region.
+    inline void check_composition (const Vector<Region>& regions)
+    {
+        for (int i = 0; i < regions.size(); ++i) {
+            const auto& region = regions[i];
+            for (int n = 0; n < NumSpec; ++n) {
+                const Real measured = region.target_species_mass[n];
+                const Real predicted = region.target_mass * region.surface.xn[n];
+                // Allow for roundoff in mass fractions and independent reductions.
+                constexpr Real tol = 1024.0_rt * std::numeric_limits<Real>::epsilon();
+                if (!(std::abs(measured - predicted) <= tol * region.target_mass)) {
+                    std::ostringstream msg;
+                    msg << "SCF region " << i+1 << " cannot preserve species masses with its central composition. "
+                        << short_spec_names_cxx[n] << " mass on the mesh = " << measured / C::M_solar
+                        << ", mass using the central composition = " << predicted / C::M_solar
+                        << " solar masses.";
+                    amrex::Abort(msg.str());
+                }
+            }
+        }
+    }
 
     /// Capture just the stellar positions in device kernels.
     inline auto region_centers (const Vector<Region>& regions)
@@ -164,29 +188,35 @@ namespace scf {
         return count;
     }
 
-    /// Average the first moments down separately. Multiplying the base density
-    /// by the coarse cell position would lose the subcell mass distribution.
-    inline MultiFab initial_moments (Castro& base, Amr& hierarchy, Real ambient)
+    /// Average moments and species densities above ambient down separately.
+    /// Form (rho - rho_amb) X_k before averaging, since a mixed coarse cell
+    /// need not have the same composition as its stellar material.
+    inline MultiFab initial_integrals (Castro& base, Amr& hierarchy, Real ambient)
     {
         MultiFab fine;
         for (int lev = hierarchy.finestLevel(); lev >= 0; --lev) {
             auto& level_data = base.getLevel(lev);
             const auto& state = level_data.get_new_data(State_Type);
             const auto gd = level_data.Geom().data();
-            MultiFab moments(state.boxArray(), state.DistributionMap(), 3, 0);
+            MultiFab moments(state.boxArray(), state.DistributionMap(), 3 + NumSpec, 0);
             for (MFIter mfi(state, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
                 const auto rho = state.const_array(mfi);
                 const auto q = moments.array(mfi);
                 amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
                     const auto r = relative_position(i, j, k, gd);
+                    const Real density = rho(i,j,k,URHO);
+                    const Real excess = density - ambient;
                     for (int d = 0; d < 3; ++d) {
-                        q(i,j,k,d) = (rho(i,j,k,URHO) - ambient) * r[d];
+                        q(i,j,k,d) = excess * r[d];
+                    }
+                    for (int n = 0; n < NumSpec; ++n) {
+                        q(i,j,k,3+n) = excess * (rho(i,j,k,UFS+n) / density);
                     }
                 });
             }
             if (lev < hierarchy.finestLevel()) {
                 amrex::average_down(fine, moments, hierarchy.Geom(lev+1), hierarchy.Geom(lev),
-                                    0, 3, hierarchy.refRatio(lev));
+                                    0, 3 + NumSpec, hierarchy.refRatio(lev));
             }
             fine = std::move(moments);
         }
@@ -203,7 +233,7 @@ namespace scf {
         if (count > 1 && (AMREX_SPACEDIM != 3 || gd.Coord() != 0 || !do_rotation || !(get_omega() > 0.0_rt))) {
             amrex::Abort("Multiple SCF regions require a rotating 3D Cartesian model");
         }
-        const auto moments = initial_moments(base, hierarchy, ambient);
+        const auto moments = initial_integrals(base, hierarchy, ambient);
         Vector<Region> regions(count);
         Position barycenter{};
         Real total = 0.0_rt;
@@ -231,6 +261,25 @@ namespace scf {
             if (!(region.target_mass > 0.0_rt) || !std::isfinite(region.target_mass)) {
                 amrex::Abort("SCF requires a finite positive mass in every region");
             }
+
+            for (int kspec = 0; kspec < NumSpec; ++kspec) {
+                ReduceOps<ReduceOpSum> mass_sum;
+                ReduceData<Real> mass_data(mass_sum);
+                using MassTuple = typename decltype(mass_data)::Type;
+                for (MFIter mfi(state, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+                    const auto id = labels.const_array(mfi);
+                    const auto q = moments.const_array(mfi);
+                    mass_sum.eval(mfi.tilebox(), mass_data, [=] AMREX_GPU_DEVICE (int i, int j, int k) -> MassTuple {
+                        if (id(i,j,k) != -(n+1)) {
+                            return {0.0_rt};
+                        }
+                        return {q(i,j,k,3+kspec) * geometry_util::volume(i,j,k,gd)};
+                    });
+                }
+                region.target_species_mass[kspec] = amrex::get<0>(mass_data.value());
+            }
+            ParallelDescriptor::ReduceRealSum(region.target_species_mass.data(), NumSpec);
+
             const Position moment(integrals[1], integrals[2], integrals[3]);
             region.center = moment / region.target_mass;
             total += region.target_mass;

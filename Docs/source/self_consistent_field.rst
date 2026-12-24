@@ -36,6 +36,12 @@ Initial model requirements
   refined cells. Normalize the initial profiles on the mesh if precise
   target masses are required.
 * Use a common temperature and uniform composition within each star.
+  Before relaxation Castro measures the mass of each species in each
+  region, including mixed cells, using :math:`M_k=\int X_k\,dm` with
+  :math:`dm=(\rho-\rho_{\rm amb})\,dV`. If applying the central composition
+  throughout a region would change this inventory beyond roundoff,
+  initialization stops and reports the affected species.
+
   The equation of state must support inversion from temperature and
   specific Gibbs free energy. A cold, constant-entropy equation of state
   can use temperature and specific enthalpy instead.
