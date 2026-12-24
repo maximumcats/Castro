@@ -31,7 +31,7 @@ namespace scf {
         const int count = static_cast<int>(regions.size());
         const int axis_x = count > 1 ? rot_axis % 3 : 0;
         const int axis_y = count > 1 ? (rot_axis + 1) % 3 : 1;
-        const Isotherm isotherm(component.surface);
+        const auto barotrope = component.barotrope();
         const Real bernoulli = component.bernoulli;
         const auto accel = correction.acceleration;
 
@@ -85,7 +85,7 @@ namespace scf {
                         const Real H = bernoulli + neg_phi_eff_arr(i,j,k) + accel.dotProduct(dr);
 
                         scf_eos_t eos_state;
-                        isotherm.set_state(state_arr, i, j, k, region, lev, H, eos_state);
+                        barotrope.at(H).set_state(state_arr, i, j, k, region, lev, H, eos_state);
 
                         // Convergence test
 
@@ -93,7 +93,7 @@ namespace scf {
                         norm = std::abs(rho - old_rho);
                         if (H > 0.0_rt) {
                             dv = geometry_util::volume(i, j, k, geomdata);
-                            dm = (rho - isotherm.rho_surface) * dv;
+                            dm = (rho - barotrope.surface.rho_surface) * dv;
                             // dH = dP/rho, so d(rho)/dC = rho / (dP/drho)_T.
                             dmdc = rho * dv / eos_state.dpdr;
                             extent = dr.vectorLength() + geomdata.CellSize(0);
@@ -163,6 +163,8 @@ namespace scf {
     {
         auto& component = regions[region];
         const bool multiple = regions.size() > 1;
+        const Real mass_tol = component.profile.initial.empty() ? 0.1_rt * scf_relax_tol :
+            std::max(1024.0_rt * std::numeric_limits<Real>::epsilon(), std::min(1.e-10_rt, 0.1_rt * scf_relax_tol));
         const Real moment_scale = component.target_mass * component.center.vectorLength();
 
         // Half the central potential is the surface potential for an n = 1 polytrope.
@@ -172,7 +174,7 @@ namespace scf {
 
         for (int iter = 1; ; ++iter) {
             evaluate_trial(base, rho_old, neg_phi_eff, regions, correction, region);
-            if (std::abs(component.mass / component.target_mass - 1.0_rt) < 0.1_rt * scf_relax_tol &&
+            if (std::abs(component.mass / component.target_mass - 1.0_rt) < mass_tol &&
                 (!multiple || correction.moment.vectorLength() < 1.e-5_rt * scf_relax_tol * moment_scale)) {
                 ParallelDescriptor::ReduceRealMax(component.peak);
                 ParallelDescriptor::ReduceRealMax(correction.norm);
@@ -193,6 +195,100 @@ namespace scf {
                 amrex::Abort(msg.str());
             }
             newton_step(component, correction, potential_depth, multiple);
+        }
+    }
+
+    /// Distribute each cell's mass between two adjacent enthalpy surfaces.
+    /// Reusing these weights for X_k makes the remap conservative.
+    inline void remap_composition (Castro& base, const LevelData& old_density,
+                                   const LevelData& neg_phi_eff, Vector<Region>& regions,
+                                   int index, Position acceleration, Real depth)
+    {
+        auto& star = regions[index];
+        auto& profile = star.profile;
+        if (profile.initial.empty()) {
+            return;
+        }
+        const int intervals = base.getLevel(static_cast<int>(old_density.size()) - 1).Geom().Domain().longside();
+        const Real C0 = star.bernoulli;
+        const Real spacing = (depth + C0) / intervals;
+        if (!(spacing > 0.0_rt)) {
+            amrex::Abort("SCF requires a positive enthalpy range for composition redistribution");
+        }
+        const auto centers = region_centers(regions);
+        const int count = static_cast<int>(regions.size());
+        const Real ambient = star.surface.rho;
+        Gpu::DeviceVector<Real> mass(intervals+1, 0.0_rt);
+        auto weights = mass.data();
+        Gpu::DeviceVector<Real> changes(2*NumSpec, 0.0_rt);
+        auto delta = changes.data();
+
+        // Hold the density fixed during redistribution. Recompute the energy
+        // at the same temperature after updating the mass fractions.
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto barotrope = star.barotrope();
+            for (int lev = 0; lev < old_density.size(); ++lev) {
+                auto& cs = base.getLevel(lev);
+                const auto gd = cs.Geom().data();
+                auto& state = cs.get_new_data(State_Type);
+                for (MFIter mfi(state, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+                    const auto s = state.array(mfi);
+                    const auto old = old_density[lev].const_array(mfi);
+                    const auto phi = neg_phi_eff[lev].const_array(mfi);
+                    amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                        const Position r = relative_position(i,j,k,gd);
+                        const Real rho = s(i,j,k,URHO);
+                        if (old(i,j,k) <= 0.0_rt || rho <= ambient || nearest_star(r, centers, count) != index) {
+                            return;
+                        }
+                        const Real H = C0 + phi(i,j,k) + acceleration.dotProduct(r - centers[index]);
+                        const Real dm = (rho - ambient) * geometry_util::volume(i,j,k,gd);
+                        if (pass == 0) {
+                            const auto [l, f] = MassInterval(H, spacing, intervals);
+                            Gpu::Atomic::Add(&weights[l], (1-f)*dm);
+                            Gpu::Atomic::Add(&weights[l+1], f*dm);
+                        } else {
+                            scf_eos_t e;
+                            e.rho = rho;
+                            e.T = s(i,j,k,UTEMP);
+                            const auto local = barotrope.at(H);
+                            for (int n = 0; n < NumSpec; ++n) {
+                                e.xn[n] = local.composition[n];
+                                const Real dx = e.xn[n] - s(i,j,k,UFS+n)/rho;
+                                Gpu::Atomic::Add(&delta[n], dm*std::abs(dx));
+                                Gpu::Atomic::Add(&delta[NumSpec+n], dm*e.xn[n]);
+                                s(i,j,k,UFS+n) = rho*e.xn[n];
+                            }
+#if NAUX_NET > 0
+                            for (int n = 0; n < NumAux; ++n) {
+                                e.aux[n] = s(i,j,k,UFX+n) / rho;
+                            }
+#endif
+#ifdef AUX_THERMO
+                            set_aux_comp_from_X(e);
+                            for (int n = 0; n < NumAux; ++n) {
+                                s(i,j,k,UFX+n) = rho*e.aux[n];
+                            }
+#endif
+                            eos(eos_input_rt, e);
+                            s(i,j,k,UEINT) = rho*e.e;
+                            s(i,j,k,UEDEN) = rho*e.e;
+                        }
+                    });
+                }
+            }
+            if (pass == 0) {
+                const auto distribution = global_masses(mass);
+                profile.spacing = spacing;
+                profile.update(star.surface, distribution, star.target_mass / star.mass);
+            }
+        }
+        const auto change = global_masses(changes);
+        profile.change = *std::max_element(change.begin(), change.begin()+NumSpec) / star.target_mass;
+        profile.mass_error = 0.0_rt;
+        for (int n = 0; n < NumSpec; ++n) {
+            const Real error = std::abs(change[NumSpec+n] - star.target_species_mass[n]);
+            profile.mass_error = std::max(profile.mass_error, error / star.target_mass);
         }
     }
 
@@ -221,6 +317,7 @@ namespace scf {
                                                    regions[region].center, cutoff);
             solve_bernoulli(base, rho_old, neg_phi_eff, regions, corrections[region], region,
                             depth, first_iteration);
+            remap_composition(base, rho_old, neg_phi_eff, regions, region, corrections[region].acceleration, depth);
         }
 
         for (int lev = finest_level-1; lev >= 0; --lev) {
@@ -261,7 +358,11 @@ namespace scf {
     {
         const bool multiple = regions.size() > 1;
         Real density_error = 0.0_rt;
+        Real composition_error = 0.0_rt;
+        Real species_error = 0.0_rt;
         for (int n = 0; n < regions.size(); ++n) {
+            species_error = std::max(species_error, regions[n].profile.mass_error);
+            composition_error = std::max(composition_error, regions[n].profile.change);
             density_error = std::max(density_error, corrections[n].norm / regions[n].peak);
         }
 
@@ -273,6 +374,10 @@ namespace scf {
             os << "\n\n";
             os << "   Relaxation iterations completed: " << iter << "\n";
             os << "   Maximum density change / peak density: " << density_error << "\n";
+            if (composition_error > 0.0_rt || species_error > 0.0_rt) {
+                os << "   Maximum species mass error / stellar mass: " << species_error << "\n";
+                os << "   Mass-weighted composition change: " << composition_error << "\n";
+            }
             os << "   Relative mass error: " << model.mass_error << "\n";
             if (multiple) {
                 if (regions.size() == 2) {
@@ -301,7 +406,8 @@ namespace scf {
             os << "   Mass: " << model.mass / C::M_solar << " solar masses\n";
         }
 
-        if (density_error < scf_relax_tol && model.mass_error < scf_relax_tol &&
+        if (density_error < scf_relax_tol && composition_error < scf_relax_tol &&
+            species_error < scf_relax_tol && model.mass_error < scf_relax_tol &&
             force_error < scf_relax_tol && force_change < scf_relax_tol) {
             return true;
         }

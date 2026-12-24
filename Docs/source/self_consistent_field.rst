@@ -35,12 +35,11 @@ Initial model requirements
   Castro conserves each region's initial mass above ambient, including
   refined cells. Normalize the initial profiles on the mesh if precise
   target masses are required.
-* Use a common temperature and uniform composition within each star.
-  Before relaxation Castro measures the mass of each species in each
-  region, including mixed cells, using :math:`M_k=\int X_k\,dm` with
-  :math:`dm=(\rho-\rho_{\rm amb})\,dV`. If applying the central composition
-  throughout a region would change this inventory beyond roundoff,
-  initialization stops and reports the affected species.
+* Use a common temperature. For each region Castro measures the initial
+  mass of each species, :math:`M_k=\int X_k\,dm`, where
+  :math:`dm=(\rho-\rho_{\rm amb})\,dV`. Experimental support for stratified
+  stars assumes composition varies with pressure alone and requires
+  both :math:`(T,g)` and :math:`(T,P)` equation of state inputs.
 
   The equation of state must support inversion from temperature and
   specific Gibbs free energy. A cold, constant-entropy equation of state
@@ -75,6 +74,14 @@ the specific Gibbs free energy :math:`g=h-Ts` satisfies
 :math:`dg=dP/\rho`. Thus :math:`H=g-g_{\rm amb}`, and the equation of state
 recovers the density from :math:`(T,g_{\rm amb}+H)`. For a cold equation of state
 with constant entropy, :math:`H=h-h_{\rm amb}` also holds.
+
+When composition varies, the fixed-composition identity for :math:`dg`
+applies locally. Castro orders the initial material by pressure and
+redistributes its species onto surfaces of :math:`H` by matching cumulative
+mass from the surface inward. It matches pressure between successive
+compositions at the midpoint in :math:`H` to determine the local offset
+:math:`g-H`. This approximates a continuous stratification and averages
+over variations along a pressure surface.
 
 At fixed potential, Castro adjusts :math:`C_i` to recover each star's
 initial mass above ambient. For multiple stars, a temporary acceleration

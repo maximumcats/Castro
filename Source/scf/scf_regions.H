@@ -2,7 +2,7 @@
 #define CASTRO_SCF_REGIONS_H
 
 #include <scf.H>
-#include <scf_eos.H>
+#include <scf_composition.H>
 #include <Rotation.H>
 #include <AMReX_iMultiFab.H>
 #include <AMReX_MultiFabUtil.H>
@@ -25,30 +25,14 @@ namespace scf {
         Real peak{};
         Real volume{};
         Real edge{};
-    };
+        CompositionProfile profile;
 
-    /// A single composition can preserve the inventory only when its mass
-    /// fractions agree with the mass-weighted fractions of the initial region.
-    inline void check_composition (const Vector<Region>& regions)
-    {
-        for (int i = 0; i < regions.size(); ++i) {
-            const auto& region = regions[i];
-            for (int n = 0; n < NumSpec; ++n) {
-                const Real measured = region.target_species_mass[n];
-                const Real predicted = region.target_mass * region.surface.xn[n];
-                // Allow for roundoff in mass fractions and independent reductions.
-                constexpr Real tol = 1024.0_rt * std::numeric_limits<Real>::epsilon();
-                if (!(std::abs(measured - predicted) <= tol * region.target_mass)) {
-                    std::ostringstream msg;
-                    msg << "SCF region " << i+1 << " cannot preserve species masses with its central composition. "
-                        << short_spec_names_cxx[n] << " mass on the mesh = " << measured / C::M_solar
-                        << ", mass using the central composition = " << predicted / C::M_solar
-                        << " solar masses.";
-                    amrex::Abort(msg.str());
-                }
-            }
+        Barotrope barotrope () const
+        {
+            return {Isotherm(surface), profile.nodes.data(),
+                    profile.nodes.empty() ? 0 : static_cast<int>(profile.nodes.size()) - 1, profile.spacing};
         }
-    }
+    };
 
     /// Capture just the stellar positions in device kernels.
     inline auto region_centers (const Vector<Region>& regions)
@@ -223,6 +207,89 @@ namespace scf {
         return fine;
     }
 
+    /// Rank the original material by pressure. The mass-weighted species
+    /// fields were averaged down before this step, including interface cells.
+    inline void initialize_composition (Region& region, int index, const MultiFab& state,
+                                        const iMultiFab& labels, const MultiFab& moments,
+                                        const Geometry& geom)
+    {
+        if (!is_input_valid(eos_input_tg) || !is_input_valid(eos_input_tp)) {
+            amrex::Abort("Stratified SCF requires (T,g) and (T,p) EOS inputs");
+        }
+
+        const auto gd = geom.data();
+        MultiFab pressure(state.boxArray(), state.DistributionMap(), 1, 0);
+        for (MFIter mfi(state, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const auto s = state.const_array(mfi);
+            const auto id = labels.const_array(mfi);
+            const auto p = pressure.array(mfi);
+            amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                p(i,j,k) = 0.0_rt;
+                if (id(i,j,k) != -(index+1)) {
+                    return;
+                }
+                scf_eos_t e;
+                e.rho = s(i,j,k,URHO);
+                e.T = s(i,j,k,UTEMP);
+                for (int n = 0; n < NumSpec; ++n) {
+                    e.xn[n] = s(i,j,k,UFS+n) / e.rho;
+                }
+#if NAUX_NET > 0
+                for (int n = 0; n < NumAux; ++n) {
+                    e.aux[n] = s(i,j,k,UFX+n) / e.rho;
+                }
+#endif
+#ifdef AUX_THERMO
+                set_aux_comp_from_X(e);
+#endif
+                eos(eos_input_rt, e);
+                p(i,j,k) = e.p;
+            });
+        }
+
+        // Logarithmic pressure spacing resolves the dilute outer material.
+        const Real peak = pressure.max(0);
+        if (!(peak > 0.0_rt)) {
+            amrex::Abort("SCF requires positive pressure to order the initial composition");
+        }
+        const Real log_range = -std::log(std::numeric_limits<Real>::epsilon());
+        const int bins = 64 * geom.Domain().longside();
+        Gpu::DeviceVector<Real> inventory(bins*NumSpec, 0.0_rt);
+        auto data = inventory.data();
+        for (MFIter mfi(state, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const auto id = labels.const_array(mfi);
+            const auto p = pressure.const_array(mfi);
+            const auto q = moments.const_array(mfi);
+            amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                if (id(i,j,k) != -(index+1)) {
+                    return;
+                }
+                const Real ratio = amrex::max(p(i,j,k)/peak, std::numeric_limits<Real>::epsilon());
+                const int bin = amrex::min(bins-1, static_cast<int>(-std::log(ratio)*bins/log_range));
+                const Real dv = geometry_util::volume(i,j,k,gd);
+                for (int n = 0; n < NumSpec; ++n) {
+                    Gpu::Atomic::Add(&data[bin*NumSpec+n], q(i,j,k,3+n)*dv);
+                }
+            });
+        }
+        const auto masses = global_masses(inventory);
+        for (int bin = bins-1; bin >= 0; --bin) {
+            CompositionProfile::Shell shell{};
+            for (int n = 0; n < NumSpec; ++n) {
+                shell.mass += masses[bin*NumSpec+n];
+            }
+            if (shell.mass > 0.0_rt) {
+                for (int n = 0; n < NumSpec; ++n) {
+                    shell.xn[n] = masses[bin*NumSpec+n] / shell.mass;
+                }
+                region.profile.initial.push_back(shell);
+            }
+        }
+        if (region.profile.initial.empty()) {
+            amrex::Abort("SCF found no material in a stratified region");
+        }
+    }
+
     /// Measure each component once. Its mass is conserved throughout relaxation.
     inline Vector<Region> identify_regions (Castro& base, Amr& hierarchy, Real ambient)
     {
@@ -262,24 +329,36 @@ namespace scf {
                 amrex::Abort("SCF requires a finite positive mass in every region");
             }
 
+            bool stratified = false;
             for (int kspec = 0; kspec < NumSpec; ++kspec) {
-                ReduceOps<ReduceOpSum> mass_sum;
-                ReduceData<Real> mass_data(mass_sum);
+                ReduceOps<ReduceOpSum, ReduceOpMin, ReduceOpMax> mass_sum;
+                ReduceData<Real, Real, Real> mass_data(mass_sum);
                 using MassTuple = typename decltype(mass_data)::Type;
                 for (MFIter mfi(state, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
                     const auto id = labels.const_array(mfi);
                     const auto q = moments.const_array(mfi);
+                    const auto s = state.const_array(mfi);
                     mass_sum.eval(mfi.tilebox(), mass_data, [=] AMREX_GPU_DEVICE (int i, int j, int k) -> MassTuple {
                         if (id(i,j,k) != -(n+1)) {
-                            return {0.0_rt};
+                            return {0.0_rt, 1.0_rt, 0.0_rt};
                         }
-                        return {q(i,j,k,3+kspec) * geometry_util::volume(i,j,k,gd)};
+                        const Real x = s(i,j,k,UFS+kspec) / s(i,j,k,URHO);
+                        return {q(i,j,k,3+kspec) * geometry_util::volume(i,j,k,gd), x, x};
                     });
                 }
-                region.target_species_mass[kspec] = amrex::get<0>(mass_data.value());
+                const auto totals = mass_data.value();
+                region.target_species_mass[kspec] = amrex::get<0>(totals);
+                Real lo = amrex::get<1>(totals);
+                Real hi = amrex::get<2>(totals);
+                ParallelDescriptor::ReduceRealMin(lo);
+                ParallelDescriptor::ReduceRealMax(hi);
+                stratified |= hi - lo > 1024.0_rt * std::numeric_limits<Real>::epsilon();
             }
             ParallelDescriptor::ReduceRealSum(region.target_species_mass.data(), NumSpec);
 
+            if (stratified) {
+                initialize_composition(region, n, state, labels, moments, base.Geom());
+            }
             const Position moment(integrals[1], integrals[2], integrals[3]);
             region.center = moment / region.target_mass;
             total += region.target_mass;

@@ -77,8 +77,8 @@ $$
 For two stars this gives Kepler's law. More generally, the same masses may
 admit several equilibria. The initial ordering matters and convergence is
 not guaranteed. Every core must be resolved on the base grid. SCF samples
-the common temperature from the first core and the composition from each
-core.
+the common temperature from the first core and uses each core composition for the
+first density solve.
 
 Each star must fit within half the distance to its nearest neighbor and
 clear the domain boundary. A failure at this geometric cutoff does not
@@ -119,7 +119,7 @@ runs, use `python analysis/run_scf.py results --analyze-only`, adding
 `--orbit` if the evolution runs are available.
 
 The binary runs set `problem.roche_radius_factor=-1` to use the specified
-period. Both stars must have uniform composition, and the orbit must be
+period. The orbit must be
 circular with zero initial phase. The solver measures masses from the
 initial grid. The usual binary diagnostics measure the relaxed centers
 and Roche radii. The optional inspiral driving force retains the Keplerian
@@ -269,3 +269,38 @@ side in 3D. To regenerate a figure, use the same directory and grid
 selection with `--analyze-only`. The executable is optional in this mode.
 A shorter `--fraction` can reuse a longer trajectory. The script
 interpolates to the requested endpoint if it falls between timesteps.
+
+### Experimental stratified binary
+
+For a 0.9 + 0.6 solar mass pair with an 80 s period, give the secondary a
+helium envelope. From `Exec/science/wdmerger`, set `exe` to the path of the
+3D Helmholtz executable and run the following with the EOS table available.
+
+```bash
+n=96
+for scf in 0 1; do
+    "$exe" inputs max_step=0 amr.checkpoint_files_output=0 \
+        amr.plot_files_output=1 amr.plot_int=1 amr.plot_file="strat${scf}_plt" \
+        "amr.plot_vars=density rho_He4 rho_C12 rho_O16" amr.derive_plot_vars=pressure \
+        "amr.n_cell=$n $n $n" amr.max_level=0 amr.blocking_factor=8 amr.max_grid_size=$n \
+        "geometry.prob_lo=-3.6e9 -3.6e9 -3.6e9" "geometry.prob_hi=3.6e9 3.6e9 3.6e9" \
+        problem.nsub=2 problem.mass_P=0.9 problem.mass_S=0.60 \
+        problem.max_hybrid_wd_mass=0.61 problem.hybrid_wd_he_shell_mass=0.1 \
+        problem.roche_radius_factor=-1 castro.rotational_period=80 \
+        castro.do_scf_initial_model=$scf castro.scf_relax_tol=1.e-3 \
+        castro.do_sponge=0 problem.relaxation_damping_factor=0
+done
+python ../../scf_tests/analysis/check_stratification.py strat0_plt00000 strat1_plt00000
+```
+
+The yt check compares the measured helium, carbon and oxygen masses above
+ambient to relative tolerance 1e-8. It ranks cells by decreasing pressure
+and checks that the mean enclosed mass fraction of helium changes by less
+than 0.01. The positive x half of the domain isolates this secondary.
+
+SCF samples the initial pressure profile on the base grid using species
+masses summed from the finest available cells. Each iteration maps that
+original profile onto the deformed star. This avoids accumulating numerical
+mixing over iterations, but a coarse base grid can broaden an interface.
+To check this at the same finest spacing, use `n=48`, `amr.max_level=1`,
+`amr.ref_ratio=2` and `amr.refine.density.value_greater=1.e4`.
