@@ -3751,7 +3751,13 @@ Gravity::actual_solve_with_mlmg (int crse_level, int fine_level,
         }
 
         mlmg.setNSolve(gravity::mlmg_nsolve);
-        final_resnorm = mlmg.solve(phi, g_rhs, rel_eps, abs_eps);
+        {
+            mlmg.setBottomSolver(amrex::BottomSolver::smoother);
+            Gpu::SingleStreamRegion one_stream;
+            Gpu::NoSyncRegion no_sync;
+            final_resnorm = mlmg.solve(phi, g_rhs, rel_eps, abs_eps);
+            Gpu::streamSynchronize();
+        }
 
         mlmg.getGradSolution(grad_phi);
     }
