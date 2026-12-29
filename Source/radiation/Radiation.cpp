@@ -1163,7 +1163,7 @@ void Radiation::state_update(MultiFab& state, MultiFab& frhoes)
 
             if (state_arr(i,j,k,UEINT) <= 0.e0_rt)
             {
-                frhoes_arr(i,j,k) = small_temp;
+                frhoes_arr(i,j,k) = castro::small_temp();
             }
             else
             {
@@ -1490,7 +1490,7 @@ void Radiation::get_planck_and_temp(MultiFab& fkp,
         {
             if (temp_arr(i,j,k) <= 0.e0_rt)
             {
-                temp_arr(i,j,k) = small_temp;
+                temp_arr(i,j,k) = castro::small_temp();
             }
             else
             {
@@ -1601,7 +1601,7 @@ void Radiation::get_rosseland(MultiFab& kappa_r,
 
               if (state_arr(i,j,k,UEINT) <= 0.e0_rt)
               {
-                  frhoe_arr(i,j,k) = small_temp;
+                  frhoe_arr(i,j,k) = castro::small_temp();
               }
               else
               {
@@ -2554,7 +2554,7 @@ void Radiation::get_rosseland_v_dcf(MultiFab& kappa_r, MultiFab& v, MultiFab& dc
 
                 if (S_arr(i,j,k,UEINT) <= 0.e0_rt)
                 {
-                    temp_arr(i,j,k) = small_temp;
+                    temp_arr(i,j,k) = castro::small_temp();
                 }
                 else
                 {

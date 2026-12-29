@@ -119,7 +119,7 @@ ambient_fill(const Box& bx, Array4<Real> const& state,
                 state(i,j,k,n) = ambient::ambient_state[n];
             }
 
-            if (castro::ambient_outflow_vel == 1) {
+            if (castro::ambient_outflow_vel() == 1) {
 
                 // extrapolate the normal velocity only if it is outgoing
                 if (i < domlo[0]) {

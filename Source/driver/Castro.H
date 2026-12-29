@@ -1534,7 +1534,7 @@ inline
 int
 Castro::get_output_at_completion()
 {
-    return output_at_completion;
+    return castro::output_at_completion();
 }
 
 #ifdef GRAVITY
@@ -1542,14 +1542,14 @@ inline
 amrex::Real
 Castro::get_point_mass ()
 {
-    return point_mass;
+    return castro::point_mass();
 }
 
 inline
 int
 Castro::using_point_mass ()
 {
-    return use_point_mass;
+    return castro::use_point_mass();
 }
 #endif
 

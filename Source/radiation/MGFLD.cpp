@@ -890,7 +890,7 @@ void Radiation::update_matter(MultiFab& rhoe_new, MultiFab& temp_new,
 
                 if (Tp_n(i,j,k) <= 0.e0_rt)
                 {
-                    Tp_n(i,j,k) = small_temp;
+                    Tp_n(i,j,k) = castro::small_temp();
                 }
                 else
                 {

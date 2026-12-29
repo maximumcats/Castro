@@ -319,12 +319,12 @@ riemann_state(const int i, const int j, const int k, const int idir,
 
 
   // Solve Riemann problem
-  if (riemann_solver == 0) {
+  if (castro::riemann_solver() == 0) {
       // Colella, Glaz, & Ferguson solver
 
       TwoShock::riemannus(ql, qr, raux, qint);
 
-  } else if (riemann_solver == 1) {
+  } else if (castro::riemann_solver() == 1) {
       // Colella & Glaz solver
 
 #ifndef RADIATION
